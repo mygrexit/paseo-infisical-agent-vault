@@ -58,7 +58,7 @@ export function expandEntries(entries: readonly string[], catalog: readonly List
   for (const entry of [...entries].sort()) {
     if (!isBundleEntry(entry)) continue;
     const bundle = bundleOf(entry);
-    const members = catalog.filter((s) => s.bundles.includes(bundle)).sort((a, b) => a.name.localeCompare(b.name));
+    const members = membersOf(catalog, bundle);
     if (members.length === 0) dropped.push(entry);
     for (const member of members) {
       if (has(member.name)) continue;
@@ -68,6 +68,11 @@ export function expandEntries(entries: readonly string[], catalog: readonly List
     }
   }
   return { services: chosen.map((s) => s.name).sort(), dropped, leftOut };
+}
+
+/** A bundle's services in the order `expandEntries` takes them. */
+function membersOf<T extends Listed>(catalog: readonly T[], bundle: string): T[] {
+  return catalog.filter((s) => s.bundles.includes(bundle)).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function describeLeftOut(l: LeftOut): string {
@@ -155,7 +160,9 @@ export function setWholeBundle(
 /**
  * Switches one service on or off. Off also turns every whole bundle that holds it into single
  * entries for its other services, so the rest of that bundle stays assigned. Members the bundle
- * left out for a host clash are not taken over: as single entries they would clash for real.
+ * used stay. Members it left out come in, in the bundle's order, where they clash with nothing the
+ * new list reaches, for example when they only shared a host with the service switched off; the
+ * others are not taken over, since as single entries they would clash for real.
  */
 export function setSingleService(
   entries: readonly string[],
@@ -164,20 +171,24 @@ export function setSingleService(
   catalog: readonly Listed[],
 ): string[] {
   if (on) return tidy([...entries, name]);
-  const leftOut = expandEntries(entries, catalog).leftOut;
-  const out: string[] = [];
-  for (const entry of entries) {
-    if (entry === name) continue;
-    if (isBundleEntry(entry)) {
-      const bundle = bundleOf(entry);
-      const members = catalog.filter((s) => s.bundles.includes(bundle)).map((s) => s.name);
-      if (members.includes(name)) {
-        const skipped = new Set(leftOut.filter((l) => l.bundle === bundle).map((l) => l.service));
-        out.push(...members.filter((m) => m !== name && !skipped.has(m)));
-        continue;
-      }
+  const used = new Set(expandEntries(entries, catalog).services);
+  const split = entries
+    .filter((e) => isBundleEntry(e) && membersOf(catalog, bundleOf(e)).some((s) => s.name === name))
+    .sort();
+  const out = entries.filter((e) => e !== name && !split.includes(e));
+  const waiting: Listed[] = [];
+  for (const entry of split) {
+    for (const member of membersOf(catalog, bundleOf(entry))) {
+      if (member.name === name) continue;
+      if (used.has(member.name)) out.push(member.name);
+      else waiting.push(member);
     }
-    out.push(entry);
+  }
+  // Each one taken clashes with nothing reached, so it only adds itself to what the list reaches.
+  for (const member of waiting) {
+    if (out.includes(member.name)) continue;
+    const reached = new Set(expandEntries(out, catalog).services);
+    if (conflictsWith(member, catalog.filter((s) => reached.has(s.name))).length === 0) out.push(member.name);
   }
   return tidy(out);
 }

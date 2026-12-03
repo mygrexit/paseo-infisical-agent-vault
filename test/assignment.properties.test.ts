@@ -275,17 +275,20 @@ test("A4: the switches without a pick from the picker", () => {
   );
 });
 
+/** A list and a service to switch off: mostly one the list uses. */
+const switchOffArb = caseArb.chain(({ catalog, entries }) => {
+  const { services } = expandEntries(entries, catalog);
+  return fc.record({
+    catalog: fc.constant(catalog),
+    entries: fc.constant(entries),
+    name: services.length > 0 ? fc.constantFrom(...services) : fc.constantFrom(...SERVICE_POOL),
+  });
+});
+
 test("A5: switching a service off removes it and keeps the rest of its bundles", () => {
   fc.assert(
     fc.property(
-      caseArb.chain(({ catalog, entries }) => {
-        const { services } = expandEntries(entries, catalog);
-        return fc.record({
-          catalog: fc.constant(catalog),
-          entries: fc.constant(entries),
-          name: services.length > 0 ? fc.constantFrom(...services) : fc.constantFrom(...SERVICE_POOL),
-        });
-      }),
+      switchOffArb,
       ({ catalog, entries, name }) => {
         const before = expandEntries(entries, catalog);
         const after = expandEntries(setSingleService(entries, name, false, catalog), catalog);
@@ -304,6 +307,53 @@ test("A5: switching a service off removes it and keeps the rest of its bundles",
     ),
     params,
   );
+});
+
+test("A5b: switching a service off brings in the members of its bundles that clash with nothing", () => {
+  fc.assert(
+    fc.property(switchOffArb, ({ catalog, entries, name }) => {
+      const after = expandEntries(setSingleService(entries, name, false, catalog), catalog);
+      const used = servicesOf(catalog, after.services);
+      const at = `${name} off in ${label(entries, catalog)}`;
+      for (const bundle of wholeBundles(entries).filter((b) => membersOf(catalog, b).includes(name))) {
+        for (const m of membersOf(catalog, bundle)) {
+          if (m === name || conflictsWith(byName(catalog, m)!, used).length > 0) continue;
+          assert.ok(after.services.includes(m), `${m} of ${bundle} clashes with nothing and is not used: ${at}`);
+        }
+      }
+    }),
+    params,
+  );
+});
+
+const svc = (name: string, bundles: string[], hostPattern: string): CatalogService => ({
+  name,
+  type: "http",
+  description: null,
+  hostPattern,
+  allowedMethods: null,
+  allowedPathPrefixes: null,
+  bundles,
+});
+
+test("a member left out only for the service switched off comes in", () => {
+  const catalog = [svc("api-read", ["b"], "api.example"), svc("api-write", ["b"], "api.example"), svc("docs", ["b"], "docs.example")];
+  assert.deepEqual(expandEntries(["bundle:b"], catalog).leftOut.map((l) => l.service), ["api-write"]);
+  const after = setSingleService(["bundle:b"], "api-read", false, catalog);
+  assert.deepEqual(after, ["api-write", "docs"]);
+  assert.deepEqual(expandEntries(after, catalog), { services: ["api-write", "docs"], dropped: [], leftOut: [] });
+});
+
+test("switching off keeps the members used before over what another bundle could now bring", () => {
+  // x leaves p out; m shares a host with p. Without x, m stays and p stays left out.
+  const catalog = [svc("x", ["a0", "b"], "h1.example"), svc("p", ["a1"], "h1.example, h2.example"), svc("m", ["b"], "h2.example")];
+  const entries = ["bundle:a0", "bundle:a1", "bundle:b"];
+  assert.deepEqual(expandEntries(entries, catalog).services, ["m", "x"]);
+  const after = setSingleService(entries, "x", false, catalog);
+  assert.deepEqual(after, ["bundle:a1", "m"]);
+  const r = expandEntries(after, catalog);
+  assert.deepEqual(r.services, ["m"]);
+  assert.deepEqual(r.leftOut.map((l) => `${l.service}/${l.with}`), ["p/m"]);
 });
 
 test("A6: taking a left-out service makes it used", () => {
