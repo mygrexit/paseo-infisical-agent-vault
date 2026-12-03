@@ -232,4 +232,10 @@ test("a left-out service can be taken instead of the one it clashes with", async
   const r = expandEntries(preferred, catalog);
   assert.deepEqual(r.services, ["d", "e", "f"]);
   assert.deepEqual(r.leftOut.map((l) => `${l.service}/${l.with}`), ["c/d"]);
+
+  // A service on two hosts displaces a single entry and leaves a bundle member out.
+  const wide = [svc("c", [], "h1.example"), svc("d", ["beta"], "h1.example, h2.example"), svc("a-x", ["beta"], "h2.example")];
+  const taken = preferService(["bundle:beta", "c"], "d", wide);
+  assert.deepEqual(taken, ["bundle:beta", "d"]);
+  assert.deepEqual(expandEntries(taken, wide).leftOut.map((l) => l.service), ["a-x"]);
 });
