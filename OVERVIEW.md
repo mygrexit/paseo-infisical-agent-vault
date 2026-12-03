@@ -8,6 +8,9 @@ those services and passes it as `AGENT_VAULT_PROXY`,
 `INFISICAL_AGENT_VAULT_URL` and `AGENT_VAULT_CA_FILE`, plus Git settings for the addresses you configure.
 Sessions are renewed after half their lifetime and revoked when the assignment changes, from the panel, when
 the plugin stops and, for leftovers of a killed daemon, at start.
+*Also set as general proxy* (off by default) additionally sets `HTTPS_PROXY`, `HTTP_PROXY` and their
+lowercase forms, plus `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `GIT_SSL_CAINFO`, so all traffic of the launch
+goes through the proxy.
 
 Setup: an Infisical machine identity with Universal Auth, added to the Agent Vault project with the role
 Member and the wanted access bundles granted to it. Enter its client ID and secret in the plugin settings
@@ -15,7 +18,7 @@ Member and the wanted access bundles granted to it. Enter its client ID and secr
 connection* checks login, project, services and proxy step by step. The proxy CA is fetched from the proxy
 unless you set a path.
 
-The per-project assignment only separates projects whose agents cannot read each other, such as separate
-containers or users. Otherwise agents can read each other's environment. Requires Paseo 0.18.2 or later.
+Per-project separation is a security boundary only when agents run isolated, such as in separate containers
+or as separate users. Otherwise agents can read each other's environment. Requires Paseo 0.18.2 or later.
 
 Community plugin, not affiliated with or endorsed by Infisical.
