@@ -1,4 +1,4 @@
-# Agent Vault for Paseo
+# Agent Vault for Infisical
 
 > Community plugin, not affiliated with or endorsed by Infisical or Paseo.
 >
