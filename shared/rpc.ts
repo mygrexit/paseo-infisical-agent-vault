@@ -142,11 +142,17 @@ export const credentialsRpc = defineRpc({
 export const saveCredentialsRpc = defineRpc({
   name: "agent-vault.credentials.save",
   input: z.object({ clientId: z.string().max(1024), clientSecret: z.string().max(4096) }),
-  output: z.object({ clientIdFile: z.string(), clientSecretFile: z.string(), storedAt: z.string() }),
+  output: z.object({
+    clientIdFile: z.string(),
+    clientSecretFile: z.string(),
+    storedAt: z.string(),
+    /** Sessions of the old credentials that could not be revoked; they stay valid until they expire. */
+    unrevoked: z.number().int().nonnegative().default(0),
+  }),
 });
 
 export const deleteCredentialsRpc = defineRpc({
   name: "agent-vault.credentials.delete",
   input: z.object({}),
-  output: z.object({ removed: z.boolean() }),
+  output: z.object({ removed: z.boolean(), unrevoked: z.number().int().nonnegative().default(0) }),
 });

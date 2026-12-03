@@ -182,6 +182,9 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
   // The saved values the draft started from: a save writes only the fields edited since, so it
   // does not undo what the credentials form or another client saved in the meantime.
   const [draftBase, setDraftBase] = useState<Draft | null>(null);
+  // The latest draft, for a save that finishes after the user typed on.
+  const draftRef = useRef<Draft | null>(null);
+  draftRef.current = draft;
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -273,10 +276,12 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
       }));
       setSaving(false);
       if (ok) {
-        const rest = ALL_FIELDS.filter((k) => !fields.includes(k) && draft[k] !== base[k]);
-        // The page may be closed by now; the kept draft must not bring saved edits back.
+        // Typing may have gone on while the save ran: compare the latest draft with what was saved.
+        const latest = draftRef.current ?? draft;
         const newBase = { ...base, ...Object.fromEntries(fields.map((k) => [k, draft[k]])) };
-        keepDraft(host.id, rest.length === 0 ? null : draft, newBase);
+        const rest = ALL_FIELDS.filter((k) => latest[k] !== newBase[k]);
+        // The page may be closed by now; the kept draft must not bring saved edits back.
+        keepDraft(host.id, rest.length === 0 ? null : latest, newBase);
         if (rest.length === 0) {
           setDraft(null);
           setDraftBase(null);

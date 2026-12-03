@@ -205,3 +205,12 @@ test("review: a bundle member that clashes with a chosen service is left out, no
   assert.deepEqual(r.leftOut, [{ service: "d", bundle: "one", with: "c", keys: ["api.example:443"] }]);
   assert.match(describeLeftOut(r.leftOut[0]), /d \(bundle one\) is left out: it shares api.example:443 with c/);
 });
+
+test("hardening: the Infisical URL takes plain http only for this machine", async () => {
+  const { infisicalUrlProblem } = await import("../shared/settings");
+  assert.equal(infisicalUrlProblem("https://eu.infisical.com"), null);
+  assert.equal(infisicalUrlProblem("http://127.0.0.1:8080"), null);
+  assert.equal(infisicalUrlProblem("http://localhost:8080"), null);
+  assert.equal(infisicalUrlProblem("http://[::1]:8080"), null);
+  assert.match(infisicalUrlProblem("http://infisical.internal") ?? "", /https/);
+});

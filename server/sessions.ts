@@ -43,6 +43,8 @@ interface ProjectState {
   terminals: Map<string, number>;
   /** Why sessions of this project last ended early, shown with "restart needed". */
   endReason: string | null;
+  /** Counts revocations of the whole project, so a fetch that was under way is not kept. */
+  epoch: number;
 }
 
 export const SESSION_LABEL_MAX = 128;
@@ -75,6 +77,8 @@ export class SessionManager {
   /** Sessions whose revocation failed; retried on the next revocation, by the prune timer and at stop. */
   private readonly revokeQueue = new Map<string, LiveSession>();
   private backend: Backend | null = null;
+  /** Counts revocations of every session, as on stop or a connection change. */
+  private epoch = 0;
 
   constructor(
     readonly hostId: string,
@@ -114,16 +118,23 @@ export class SessionManager {
       return null;
     }
     const current = state.current;
-    const usable =
+    let usable =
       current !== null &&
       this.isLive(current) &&
       current.api === backend.api &&
       (sameList(current.requested, requested) || this.sameReach(current, requested, backend));
     // Another way of writing the same services, such as a whole bundle instead of its members.
-    if (usable && !sameList(current.requested, requested)) current.requested = requested;
-    if (usable && !this.needsRenewal(current) && this.matchesCatalog(current, backend)) return current;
+    if (usable && !sameList(current!.requested, requested)) current!.requested = requested;
+    // A session that holds a service the assignment no longer reaches, such as one taken out of a
+    // whole bundle, is not handed out again; it is revoked.
+    if (usable && this.holdsMore(current!, backend)) {
+      const ids = this.retire(state, "a service was taken out of the assignment", (s) => s.id === current!.id);
+      void this.flushRevokeQueue(ids).catch(() => undefined);
+      usable = false;
+    }
+    if (usable && !this.needsRenewal(current!) && this.matchesCatalog(current!, backend)) return current;
     const fetching = this.fetch(backend, state, projectId, projectName, requested);
-    if (usable) {
+    if (usable && current) {
       fetching.catch(() => undefined); // Recorded in lastError; the current session carries on.
       return current;
     }
@@ -166,6 +177,13 @@ export class SessionManager {
    * False when the catalog, as last read, would give the session a different set of services: a
    * service granted or withdrawn, or a whole bundle that gained or lost one.
    */
+  private holdsMore(session: LiveSession, backend: Backend): boolean {
+    const snap = backend.catalog.snapshot();
+    if (snap.fetchedAt === null) return false;
+    const reached = new Set(expandEntries(session.requested, snap.services).services);
+    return session.services.some((name) => !reached.has(name));
+  }
+
   private matchesCatalog(session: LiveSession, backend: Backend): boolean {
     const snap = backend.catalog.snapshot();
     if (snap.fetchedAt === null) return true;
@@ -179,6 +197,8 @@ export class SessionManager {
     projectName: string | null,
     requested: string[],
   ): Promise<LiveSession> {
+    const epoch = this.epoch;
+    const projectEpoch = state.epoch;
     let catalog;
     try {
       catalog = await backend.catalog.get(CATALOG_MAX_AGE_MS);
@@ -239,13 +259,19 @@ export class SessionManager {
       revoked: false,
       api: backend.api,
     };
-    // The connection or the assignment may have changed while the session was fetched.
+    // The connection or the assignment may have changed, or the sessions been revoked, while the
+    // session was fetched.
     const now = this.backend;
-    if (now?.api !== backend.api || !sameList(assignedServices(now.settings, projectId), requested)) {
+    if (
+      now?.api !== backend.api ||
+      !sameList(assignedServices(now.settings, projectId), requested) ||
+      this.epoch !== epoch ||
+      state.epoch !== projectEpoch
+    ) {
       session.revoked = true;
       this.revokeQueue.set(session.id, session);
       void this.flushRevokeQueue([session.id]);
-      throw new VaultUnavailableError("The settings changed while fetching a session; try again");
+      throw new VaultUnavailableError("The sessions were revoked or the settings changed while fetching one; start again");
     }
     state.sessions.set(session.id, session);
     state.current = session;
@@ -289,6 +315,7 @@ export class SessionManager {
   ): Promise<{ revoked: number; failed: number }> {
     const state = this.projects.get(projectId);
     if (!state) return { revoked: 0, failed: 0 };
+    state.epoch++;
     const ids = this.retire(state, reason, which);
     return this.flushRevokeQueue(ids);
   }
@@ -312,6 +339,7 @@ export class SessionManager {
   }
 
   async revokeAll(reason: string, signal?: AbortSignal): Promise<{ revoked: number; failed: number }> {
+    this.epoch++;
     for (const state of this.projects.values()) this.retire(state, reason, () => true);
     return this.flushRevokeQueue(undefined, signal);
   }
@@ -366,9 +394,9 @@ export class SessionManager {
    * Revokes active sessions an earlier run of this host left behind (daemon killed, crash).
    * Sessions this process created, including ones fetched while the list was read, are kept.
    */
-  async revokeLeftovers(signal?: AbortSignal): Promise<number> {
+  async revokeLeftovers(signal?: AbortSignal): Promise<{ revoked: number; failed: number }> {
     const backend = this.backend;
-    if (!backend) return 0;
+    if (!backend) return { revoked: 0, failed: 0 };
     const found = await backend.api.listOwnActiveSessions({ app: "paseo", "paseo-host": this.hostId }, signal);
     await Promise.allSettled([...this.projects.values()].map((s) => s.inFlight).filter(Boolean));
     const own = this.ownSessionIds();
@@ -376,7 +404,7 @@ export class SessionManager {
     const results = await Promise.allSettled(stale.map((s) => backend.api.revokeSession(s.id, signal)));
     const failed = results.filter((r) => r.status === "rejected").length;
     if (failed > 0) this.log(`could not revoke ${failed} leftover session(s)`);
-    return stale.length - failed;
+    return { revoked: stale.length - failed, failed };
   }
 
   status(projectId: string, settings: Settings | null): ProjectStatus {
@@ -480,6 +508,7 @@ export class SessionManager {
         agents: new Map(),
         terminals: new Map(),
         endReason: null,
+        epoch: 0,
       };
       this.projects.set(projectId, state);
     }

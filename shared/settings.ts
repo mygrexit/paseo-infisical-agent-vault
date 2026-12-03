@@ -115,6 +115,13 @@ export function infisicalUrlProblem(value: string): string | null {
     return "Enter a URL such as https://app.infisical.com";
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return "Use https://";
+  // The login sends the client secret; in plain HTTP only to this machine.
+  if (url.protocol === "http:" && !isLoopback(url.hostname)) return "Use https://; plain http only for localhost";
   if (url.username || url.password || url.search || url.hash) return "Use scheme, host and path only";
   return null;
+}
+
+function isLoopback(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
 }
