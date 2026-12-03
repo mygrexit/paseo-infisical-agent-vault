@@ -9,8 +9,9 @@ those services and passes it as `AGENT_VAULT_PROXY`,
 Sessions are renewed after half their lifetime and revoked when the assignment changes, from the panel, when
 the plugin stops and, for leftovers of a killed daemon, at start.
 *Also set as general proxy* (off by default) additionally sets `HTTPS_PROXY`, `HTTP_PROXY` and their
-lowercase forms, plus `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `GIT_SSL_CAINFO`, so all traffic of the launch
-goes through the proxy.
+lowercase forms, and with a CA also `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `GIT_SSL_CAINFO`, so all
+traffic of the launch goes through the proxy. Leave it off unless the proxy lets all traffic through; a proxy
+that only passes service hosts would also cut agents off from their model.
 
 Setup: an Infisical machine identity with Universal Auth, added to the Agent Vault project with the role
 Member and the wanted access bundles granted to it. Enter its client ID and secret in the plugin settings
