@@ -276,7 +276,8 @@ npm run typecheck
 npm test
 ```
 
-The tests run without network against a stand-in for the Infisical API (`test/mock-infisical.ts`).
+The tests run without network against a stand-in for the Infisical API (`test/mock-infisical.ts`). Before you
+fix a bug, read [CONTRIBUTING.md](CONTRIBUTING.md): it asks whether the bug is a one-off or part of a class.
 [docs/infisical-api.md](docs/infisical-api.md) lists the Infisical behavior the plugin relies on, as checked
 against Infisical Cloud.
 
