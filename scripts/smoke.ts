@@ -10,6 +10,8 @@
  *                            and project-id (one value per file)
  *   SMOKE_CLIENT_ID_FILE, SMOKE_CLIENT_SECRET_FILE, SMOKE_PROJECT_ID   override single values
  *   SMOKE_CA_FILE            the proxy's CA; fetched from the proxy when not set
+ *   SMOKE_PROXY_CA_FILE      a CA for the TLS certificate of an https:// proxy itself, when the system
+ *                            does not trust it
  *   SMOKE_BUNDLE             the bundle to open a session for; default the first one granted
  *   SMOKE_URL                the address to call through the proxy; default the first service's host
  *   SMOKE_DENIED_URL         an address no service covers; default https://example.com/
@@ -23,7 +25,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { bundleEntry, bundleGroups, expandEntries } from "../shared/assignment";
-import { findConflicts } from "../shared/hosts";
+import { findConflicts, hostKeys } from "../shared/hosts";
 import type { CatalogService } from "../shared/rpc";
 import { expandPath, readSecretFile } from "../server/credentials";
 import { proxyWithToken } from "../server/env";
@@ -35,11 +37,14 @@ const dir = env.SMOKE_CREDENTIALS_DIR || "~/.config/paseo-agent-vault";
 const infisicalUrl = env.SMOKE_INFISICAL_URL || "https://app.infisical.com";
 const proxyUrl = env.SMOKE_PROXY_URL || "";
 const deniedUrl = env.SMOKE_DENIED_URL || "https://example.com/";
+const proxyCaFile = env.SMOKE_PROXY_CA_FILE ? expandPath(env.SMOKE_PROXY_CA_FILE) : "";
 const runId = randomUUID();
 const metadata = { app: "paseo-smoke", "paseo-smoke-run": runId };
 
 let failures = 0;
 const secrets: string[] = [];
+/** Holds a CA fetched from the proxy; removed at the end. */
+let tmp: string | null = null;
 
 function scrub(text: string): string {
   let out = text;
@@ -74,7 +79,11 @@ function throughProxy(url: string, token: string, caFile: string): Promise<Proxy
   return new Promise((resolve) => {
     execFile(
       "curl",
-      ["-sS", "-o", "/dev/null", "-D", "-", "--max-time", "20", "--cacert", caFile, "--proxy-cacert", caFile, url],
+      [
+        "-sS", "-o", "/dev/null", "-D", "-", "--max-time", "20", "--cacert", caFile,
+        ...(proxyCaFile ? ["--proxy-cacert", proxyCaFile] : []),
+        url,
+      ],
       { env: { PATH: env.PATH ?? "/usr/bin:/bin", https_proxy: proxy, http_proxy: proxy, no_proxy: "" } },
       (error, stdout, stderr) => {
         const statuses = [...stdout.matchAll(/^HTTP\/[\d.]+ (\d{3})/gm)].map((m) => Number(m[1]));
@@ -91,13 +100,25 @@ function throughProxy(url: string, token: string, caFile: string): Promise<Proxy
   });
 }
 
+/** The host of an address, for the report; the address as given when it is not a URL. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
 function targetUrl(services: readonly CatalogService[]): string | null {
   if (env.SMOKE_URL) return env.SMOKE_URL;
   for (const s of services) {
-    if (s.type !== "http" || !s.hostPattern || s.hostPattern.includes("*")) continue;
+    if (s.type !== "http") continue;
     if (s.allowedMethods && !s.allowedMethods.map((m) => m.toUpperCase()).includes("GET")) continue;
+    const key = hostKeys(s.hostPattern).find((k) => !k.includes("*"));
+    if (!key) continue;
+    const host = key.endsWith(":443") ? key.slice(0, -4) : key;
     const path = s.allowedPathPrefixes?.[0] ?? "/";
-    return `https://${s.hostPattern}${path.startsWith("/") ? path : `/${path}`}`;
+    return `https://${host}${path.startsWith("/") ? path : `/${path}`}`;
   }
   return null;
 }
@@ -106,6 +127,12 @@ async function main(): Promise<void> {
   if (!proxyUrl) {
     console.error("Set SMOKE_PROXY_URL to the Agent Vault proxy, such as https://proxy.example.com:17324");
     process.exit(2);
+  }
+  for (const [name, value] of [["SMOKE_URL", env.SMOKE_URL], ["SMOKE_DENIED_URL", deniedUrl]] as const) {
+    if (value && !/^https?:\/\//.test(value)) {
+      console.error(`${name} must be a full address starting with https:// or http://`);
+      process.exit(2);
+    }
   }
   const clientIdFile = env.SMOKE_CLIENT_ID_FILE || `${dir}/client-id`;
   const clientSecretFile = env.SMOKE_CLIENT_SECRET_FILE || `${dir}/client-secret`;
@@ -143,11 +170,10 @@ async function main(): Promise<void> {
 
   // 3. Proxy CA
   let caFile = env.SMOKE_CA_FILE ? expandPath(env.SMOKE_CA_FILE) : "";
-  let tmp: string | null = null;
   if (!caFile) {
     try {
       const ca = await fetchProxyCa(proxyUrl);
-      tmp = await mkdtemp(join(tmpdir(), "paseo-smoke-"));
+      tmp ??= await mkdtemp(join(tmpdir(), "paseo-smoke-"));
       caFile = join(tmp, "ca.pem");
       await writeFile(caFile, ca.pem, { mode: 0o600 });
       pass("proxy CA", `${ca.fingerprint.slice(0, 26)}..., valid until ${ca.validTo}`);
@@ -158,6 +184,7 @@ async function main(): Promise<void> {
   }
 
   const created: CreatedSession[] = [];
+  let brokeredUrl: string | null = null;
   try {
     // 4. Session with a whole bundle
     const bundle = env.SMOKE_BUNDLE || bundleGroups(catalog).find((g) => g.bundle !== null)?.bundle;
@@ -190,11 +217,14 @@ async function main(): Promise<void> {
       skip("brokered request", "no service with a plain host and GET; set SMOKE_URL");
     } else {
       const answer = await throughProxy(url, session.token, caFile);
-      if (answer.decision === "brokered") pass("brokered request", `${new URL(url).host} answered ${answer.status}`);
+      if (answer.decision === "brokered") {
+        brokeredUrl = url;
+        pass("brokered request", `${hostOf(url)} answered ${answer.status}`);
+      }
       else fail("brokered request", `${url}: status ${answer.status}, ${answer.error ?? answer.curlError ?? "not brokered"}`);
     }
     const denied = await throughProxy(deniedUrl, session.token, caFile);
-    if (denied.error === "host_not_allowed") pass("refused request", `${new URL(deniedUrl).host}: host_not_allowed`);
+    if (denied.error === "host_not_allowed") pass("refused request", `${hostOf(deniedUrl)}: host_not_allowed`);
     else if (denied.decision === "brokered") fail("refused request", `${deniedUrl} went through`);
     else fail("refused request", `${deniedUrl}: expected host_not_allowed, got ${denied.error ?? denied.curlError ?? `status ${denied.status}`}`);
 
@@ -244,24 +274,32 @@ async function main(): Promise<void> {
     } catch (error) {
       fail("cleanup", (error as Error).message);
     }
-    if (created[0] && env.SMOKE_SKIP_REVOKE_WAIT !== "1" && failures === 0) {
-      const url = targetUrl(catalog.filter((s) => created[0].services.includes(s.name))) ?? deniedUrl;
+    const first = created[0];
+    if (!first) {
+      // Nothing was opened, so there is nothing to check.
+    } else if (env.SMOKE_SKIP_REVOKE_WAIT === "1") {
+      skip("revoked token", "SMOKE_SKIP_REVOKE_WAIT is set");
+    } else if (!brokeredUrl) {
+      skip("revoked token", "no request was brokered before, so a refusal would prove nothing");
+    } else {
+      // Only the proxy's own refusal counts; a network error says nothing about the revocation.
       const until = Date.now() + 120_000;
-      let answer = await throughProxy(url, created[0].token, caFile);
-      while (answer.decision === "brokered" && Date.now() < until) {
+      let answer = await throughProxy(brokeredUrl, first.token, caFile);
+      while (answer.error !== "session_invalid" && Date.now() < until) {
         await new Promise((r) => setTimeout(r, 5000));
-        answer = await throughProxy(url, created[0].token, caFile);
+        answer = await throughProxy(brokeredUrl, first.token, caFile);
       }
-      if (answer.decision === "brokered") fail("revoked token", "the proxy still accepts it after 2 minutes");
-      else pass("revoked token", `refused by the proxy (${answer.error ?? `status ${answer.status}`})`);
+      if (answer.error === "session_invalid") pass("revoked token", "refused by the proxy (session_invalid)");
+      else if (answer.decision === "brokered") fail("revoked token", "the proxy still accepts it after 2 minutes");
+      else fail("revoked token", `no clear answer after 2 minutes: ${answer.error ?? answer.curlError ?? `status ${answer.status}`}`);
     }
-    if (tmp) await rm(tmp, { recursive: true, force: true });
   }
 }
 
 main()
   .catch((error) => fail("smoke test", (error as Error).message))
-  .finally(() => {
+  .finally(async () => {
+    if (tmp) await rm(tmp, { recursive: true, force: true });
     console.log(failures === 0 ? "\nAll checks passed" : `\n${failures} check(s) failed`);
     process.exitCode = failures === 0 ? 0 : 1;
   });
