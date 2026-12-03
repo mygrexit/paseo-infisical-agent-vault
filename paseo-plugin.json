@@ -3,6 +3,10 @@
   "name": "Agent Vault for Infisical",
   "description": "Short-lived Infisical Agent Vault sessions for agents and terminals, chosen per project",
   "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshot-settings.png",
+    "assets/screenshot-project.png"
+  ],
   "requirements": {
     "paseo": ">=0.18.2"
   }
