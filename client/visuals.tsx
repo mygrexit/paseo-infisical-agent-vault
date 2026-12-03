@@ -82,12 +82,21 @@ export function count(n: number, one: string, many = `${one}s`): string {
  * A settings card outlined in the danger color, for state that is lost unless the user acts, such
  * as unsaved changes. Rows inside get the same dividers as in a settings card.
  */
-export function AttentionCard({ theme, children }: { theme: PluginTheme; children: ReactNode }) {
+export function AttentionCard({
+  theme,
+  tone = "danger",
+  children,
+}: {
+  theme: PluginTheme;
+  /** "neutral" draws it like a settings card, so a card that switches tone keeps its size. */
+  tone?: "danger" | "neutral";
+  children: ReactNode;
+}) {
   return (
     <View
       style={{
         borderWidth: 1,
-        borderColor: theme.colors.statusDanger,
+        borderColor: tone === "danger" ? theme.colors.statusDanger : theme.colors.border,
         borderRadius: 8,
         overflow: "hidden",
         backgroundColor: theme.colors.surface1,

@@ -3,7 +3,7 @@
 ## 1.0.1
 
 - Unsaved changes are outlined in red, at the top of the page and under each edited section
-- Unsaved changes are kept when you leave the settings page and come back
+- Unsaved changes are kept when you leave the settings page and come back, while Paseo stays open
 - Git addresses are separated by commas, matching the one-line field
 
 ## 1.0.0
