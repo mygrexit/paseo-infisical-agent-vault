@@ -1,6 +1,6 @@
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPlugin } from "../server/plugin";
 import { InfisicalClient, InfisicalError, forgetRefusedLogins } from "../server/infisical";
@@ -631,6 +631,128 @@ test("hardening: a login error that repeats the request does not carry the secre
   await assert.rejects(client.checkLogin(), (error: Error) => {
     assert.ok(!error.message.includes(CLIENT_SECRET));
     assert.match(error.message, /\*\*\*/);
+    return true;
+  });
+});
+
+test("review 2: no start gets a session with the old connection while its sessions are revoked", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  await settle(200);
+  assert.ok(await h.runHook("agent.open.before", { request: openRequest() }));
+  // Revoking is slow, fetching a session quick.
+  mock.delays = { "/api/v1/agent-vault/sessions/": 300, "/api/v1/agent-vault/sessions": 20 };
+  // The same file under another path: a connection change.
+  h.setSettings({ clientSecretFile: `${h.dir}/./client-secret` });
+  await settle(30);
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ agentId: "during" }) }), undefined);
+  await settle(500);
+  mock.delays = {};
+  assert.equal(mock.activeSessions().length, 0, "every session of the old connection is revoked");
+  await stop();
+});
+
+test("review 2: a replaced client does not log in again", async () => {
+  const client = new InfisicalClient({ baseUrl: mock.url, projectId: PROJECT_ID, readClientId: async () => CLIENT_ID, readClientSecret: async () => CLIENT_SECRET });
+  client.retire();
+  await assert.rejects(client.revokeSession("x"), /replaced/);
+  assert.equal(mock.calls.filter((c) => c.path.includes("login")).length, 0);
+});
+
+test("review 2: a wider older session is revoked too, not only the current one", async () => {
+  let now = Date.now();
+  mock.now = () => now;
+  const { h, stop } = start({ assignments: { "prj-a": ["bundle:bundle-b"] }, sessionTtlHours: 24 }, { now: () => now });
+  await settle(200);
+  await h.runHook("agent.open.before", { request: openRequest() });
+  now += 13 * 3_600_000;
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
+  await settle(100);
+  assert.equal(mock.activeSessions().length, 2, "renewed; the older session still runs");
+  mock.services = mock.services.map((s) => (s.name === "test-b" ? { ...s, bundles: ["bundle-a"] } : s));
+  await h.rpc("agent-vault.catalog", { refresh: true });
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "a3" }) });
+  await settle(100);
+  assert.deepEqual(mock.activeSessions().map((s) => s.services), [["test-a2"]]);
+  await stop();
+});
+
+test("review 2: a session fetched while the catalog takes a service out is not handed out", async () => {
+  const { h, stop } = start({ assignments: { "prj-a": ["bundle:bundle-b"] } });
+  await settle(200);
+  await h.rpc("agent-vault.catalog", {});
+  mock.delays = { "/api/v1/agent-vault/sessions": 150 };
+  const pending = h.runHook("agent.open.before", { request: openRequest() });
+  await settle(30);
+  mock.services = mock.services.map((s) => (s.name === "test-b" ? { ...s, bundles: ["bundle-a"] } : s));
+  await h.rpc("agent-vault.catalog", { refresh: true });
+  assert.equal(await pending, undefined);
+  await settle(300);
+  assert.equal(mock.activeSessions().length, 0, "the wider session was revoked");
+  await stop();
+});
+
+test("review 2: an unreadable list of untrusted workspaces blocks sessions until it can be read", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  await settle(200);
+  const file = join(h.dir, "data", "untrusted.json");
+  mkdirSync(join(h.dir, "data"), { recursive: true });
+  writeFileSync(file, "{broken");
+  const again = createPlugin(h.server, { hostId: "testhost-1234", daemonEnv: {}, log: () => {}, pruneIntervalMs: 60_000, dataDir: join(h.dir, "data") });
+  await stop();
+  await settle(100);
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  assert.equal(mock.activeSessions().length, 0);
+  writeFileSync(file, '["ws-fork"]\n');
+  assert.ok(await h.runHook("agent.open.before", { request: openRequest() }), "readable again");
+  h.workspaces.set("ws-fork", { id: "ws-fork", projectId: "prj-a", projectDisplayName: "Alpha" });
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-fork" }) }), undefined);
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-a", workspaceId: "ws-fork" });
+  assert.equal(status.untrusted, true, "the panel learns of the block");
+  await again();
+});
+
+test("review 2: a change during the first settings read is not undone by that read", async () => {
+  const h = createHarness({ infisicalUrl: mock.url, defaultServices: ["test-b"] });
+  h.workspaces.set("ws-a", { id: "ws-a", projectId: "prj-a", projectDisplayName: "Alpha" });
+  const register = h.server.registerSettings.bind(h.server);
+  (h.server as any).registerSettings = (definition: any) => {
+    const handle = register(definition);
+    return { ...handle, read: async () => { const s = await handle.read(); await settle(100); return s; } };
+  };
+  const stop = createPlugin(h.server, { hostId: "testhost-1234", daemonEnv: {}, log: () => {}, pruneIntervalMs: 60_000, dataDir: join(h.dir, "data") });
+  await settle(20);
+  h.setSettings({ defaultServices: [] });
+  await settle(250);
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  assert.equal(mock.sessions.length, 0);
+  await stop();
+});
+
+test("review 2: a session request without an answer is looked for later", async () => {
+  let clock = Date.now();
+  const { h, stop } = start({ defaultServices: ["test-b"] }, { now: () => clock, pruneIntervalMs: 20 });
+  await settle(200);
+  // The session Infisical created although the answer was lost.
+  const client = new InfisicalClient({ baseUrl: mock.url, projectId: PROJECT_ID, readClientId: async () => CLIENT_ID, readClientSecret: async () => CLIENT_SECRET });
+  await client.createSession({ services: ["test-b"], ttl: "24h", label: "lost", metadata: { app: "paseo", "paseo-host": "testhost-1234" } });
+  await h.rpc("agent-vault.catalog", {});
+  mock.failAll = 503;
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  mock.failAll = null;
+  await settle(100);
+  assert.equal(mock.sessions[0].revokedAt, null, "not at once");
+  clock += 6 * 60_000;
+  await settle(200);
+  assert.ok(mock.sessions[0].revokedAt, "revoked by the later check");
+  await stop();
+});
+
+test("review 2: a long echoed secret does not leak in part", async () => {
+  mock.loginEcho = true;
+  const secret = Array.from({ length: 60 }, (_, i) => `s${i}x`.padEnd(10, "q")).join("");
+  const client = new InfisicalClient({ baseUrl: mock.url, projectId: PROJECT_ID, readClientId: async () => CLIENT_ID, readClientSecret: async () => secret });
+  await assert.rejects(client.checkLogin(), (error: Error) => {
+    assert.ok(!error.message.includes(secret.slice(0, 20)), error.message);
     return true;
   });
 });

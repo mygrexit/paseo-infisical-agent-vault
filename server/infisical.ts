@@ -61,11 +61,14 @@ export function forgetRefusedLogins(): void {
 
 const PAGE = 100;
 const MAX_PAGES = 50;
+/** The most sessions or services one list call returns. */
+export const LIST_LIMIT = PAGE * MAX_PAGES;
 
 export class InfisicalClient {
   private accessToken: string | null = null;
   private accessTokenExpiresAt = 0;
   private loginInFlight: Promise<string> | null = null;
+  private retired = false;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly base: string;
@@ -80,6 +83,15 @@ export class InfisicalClient {
   forgetLogin(): void {
     this.accessToken = null;
     this.accessTokenExpiresAt = 0;
+  }
+
+  /**
+   * For a client whose connection was replaced: it keeps its access token for revocations but does
+   * not log in again, as the credential files may hold another identity by then, meant for another
+   * Infisical.
+   */
+  retire(): void {
+    this.retired = true;
   }
 
   /** Logs in (or reuses a valid access token) to check the credentials. */
@@ -182,6 +194,9 @@ export class InfisicalClient {
 
   private async login(signal?: AbortSignal): Promise<string> {
     if (this.accessToken && this.now() < this.accessTokenExpiresAt - 60_000) return this.accessToken;
+    if (this.retired) {
+      throw new InfisicalError("The Infisical connection was replaced; its access token is no longer valid", null, null);
+    }
     if (!this.loginInFlight) {
       this.loginInFlight = (async () => {
         const [clientId, clientSecret] = await Promise.all([
@@ -200,7 +215,7 @@ export class InfisicalClient {
         );
         if (!response.ok) {
           // A gateway may echo the request; the secret must not reach logs or the app.
-          const error = redact(await toError(response, "Login to Infisical failed"), [clientSecret, clientId]);
+          const error = await toError(response, "Login to Infisical failed", [clientSecret, clientId]);
           // Refused credentials only; a rate limit (429) says nothing about them.
           if (response.status === 400 || response.status === 401 || response.status === 403) {
             for (const [k, v] of refusedLogins) if (this.now() - v.at >= LOGIN_RETRY_MS) refusedLogins.delete(k);
@@ -247,7 +262,7 @@ export class InfisicalClient {
         this.forgetLogin();
         continue;
       }
-      if (!response.ok) throw redact(await toError(response, `Infisical refused ${describe(method, path)}`), [token]);
+      if (!response.ok) throw await toError(response, `Infisical refused ${describe(method, path)}`, [token]);
       return response.json().catch(() => ({}));
     }
     throw new InfisicalError("Infisical rejected the access token twice", 401, null);
@@ -288,14 +303,17 @@ function describe(method: string, path: string): string {
   return `${method} ${clean}`;
 }
 
-/** The error with every given value in its message replaced by `***`. */
-function redact(error: InfisicalError, values: readonly string[]): InfisicalError {
-  let message = error.message;
-  for (const value of values) if (value && value.length >= 8) message = message.split(value).join("***");
-  return message === error.message ? error : new InfisicalError(message, error.status, error.code);
+/** `text` with every given value, also as escaped in JSON, replaced by `***`. */
+function redact(text: string, values: readonly string[]): string {
+  for (const value of values) {
+    if (!value) continue;
+    for (const form of new Set([value, JSON.stringify(value).slice(1, -1)])) text = text.split(form).join("***");
+  }
+  return text;
 }
 
-async function toError(response: Response, fallback: string): Promise<InfisicalError> {
+/** An error from Infisical's answer. `secrets` are taken out before the message is shortened. */
+async function toError(response: Response, fallback: string, secrets: readonly string[]): Promise<InfisicalError> {
   let code: string | null = null;
   let message = "";
   try {
@@ -311,8 +329,8 @@ async function toError(response: Response, fallback: string): Promise<InfisicalE
   } catch {
     // Not JSON; keep the fallback.
   }
-  const text = message ? `${fallback}: ${message.slice(0, 400)}` : `${fallback} (HTTP ${response.status})`;
-  return new InfisicalError(text, response.status, code);
+  const text = message ? `${fallback}: ${redact(message, secrets).slice(0, 400)}` : `${fallback} (HTTP ${response.status})`;
+  return new InfisicalError(text, response.status, code ? redact(code, secrets) : null);
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {

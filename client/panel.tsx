@@ -65,8 +65,8 @@ export function VaultPanel({ workspaceId, theme, layout, openSettings }: PluginW
   const catalog = useQuery({ queryKey: CATALOG_KEY, queryFn: () => getCatalog({}), refetchInterval: 60_000 });
   const projectId = project?.id ?? "";
   const status = useQuery({
-    queryKey: statusKey(projectId),
-    queryFn: () => getStatus({ projectId }),
+    queryKey: [...statusKey(projectId), workspaceId],
+    queryFn: () => getStatus({ projectId, workspaceId }),
     enabled: !!projectId,
     refetchInterval: 15_000,
   });
@@ -87,8 +87,9 @@ export function VaultPanel({ workspaceId, theme, layout, openSettings }: PluginW
       toast.error((error as Error).message);
     } finally {
       setBusy(false);
+      void refreshStatus();
     }
-  }, [trust, workspaceId, toast]);
+  }, [trust, workspaceId, toast, refreshStatus]);
 
   const doRevoke = useCallback(async () => {
     setBusy(true);
@@ -124,6 +125,8 @@ export function VaultPanel({ workspaceId, theme, layout, openSettings }: PluginW
   if (settings.status === "loading") return <Loading />;
 
   const s = status.data;
+  // The metadata, or the plugin's own record when the metadata write failed.
+  const untrusted = project.untrusted || s?.untrusted === true;
   const problems = catalog.data?.configProblems ?? [];
   const padding = layout.compact ? 16 : 24;
 
@@ -140,7 +143,7 @@ export function VaultPanel({ workspaceId, theme, layout, openSettings }: PluginW
             />
           </SettingsCard>
         ) : null}
-        {project.untrusted ? (
+        {untrusted ? (
           <SettingsCard>
             <SettingsAction
               label="Untrusted workspace"
@@ -153,7 +156,7 @@ export function VaultPanel({ workspaceId, theme, layout, openSettings }: PluginW
         ) : null}
         <SettingsCard>
           <SettingsRow label="Session" hint={sessionLine(s)}>
-            <StatusPill {...sessionPill(s, project.untrusted)} theme={theme} />
+            <StatusPill {...sessionPill(s, untrusted)} theme={theme} />
           </SettingsRow>
           {s && s.liveSessions > 1 ? (
             <SettingsRow

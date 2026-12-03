@@ -4,9 +4,12 @@ import type { ProjectStatus } from "../shared/rpc";
 import { describeLeftOut, entryLabel, expandEntries, isBundleEntry, MAX_SESSION_SERVICES } from "../shared/assignment";
 import { assignedServices, type Settings } from "../shared/settings";
 import type { Catalog } from "./catalog";
-import type { CreatedSession, InfisicalClient } from "./infisical";
+import { InfisicalError, LIST_LIMIT, type CreatedSession, type InfisicalClient } from "./infisical";
 
-export type VaultApi = Pick<InfisicalClient, "createSession" | "revokeSession" | "listOwnActiveSessions">;
+export type VaultApi = Pick<InfisicalClient, "createSession" | "revokeSession" | "listOwnActiveSessions"> & {
+  /** Called when the connection is replaced: the client then no longer logs in again. */
+  retire?(): void;
+};
 
 export interface Backend {
   settings: Settings;
@@ -79,6 +82,11 @@ export class SessionManager {
   private backend: Backend | null = null;
   /** Counts revocations of every session, as on stop or a connection change. */
   private epoch = 0;
+  /**
+   * Called when a session request failed in a way that leaves open whether Infisical created the
+   * session (no answer, a server error), so the plugin can look for it later.
+   */
+  onUncertainCreate: () => void = () => {};
 
   constructor(
     readonly hostId: string,
@@ -117,21 +125,18 @@ export class SessionManager {
       state.conflicts = [];
       return null;
     }
+    // Sessions that hold a service their assignment no longer reaches, such as one taken out of a
+    // whole bundle, are revoked: the current one and older ones agents still run with.
+    const wider = this.retire(state, "a service was taken out of the assignment", (s) => this.holdsMore(s, backend));
+    if (wider.length > 0) void this.flushRevokeQueue(wider).catch(() => undefined);
     const current = state.current;
-    let usable =
+    const usable =
       current !== null &&
       this.isLive(current) &&
       current.api === backend.api &&
       (sameList(current.requested, requested) || this.sameReach(current, requested, backend));
     // Another way of writing the same services, such as a whole bundle instead of its members.
     if (usable && !sameList(current!.requested, requested)) current!.requested = requested;
-    // A session that holds a service the assignment no longer reaches, such as one taken out of a
-    // whole bundle, is not handed out again; it is revoked.
-    if (usable && this.holdsMore(current!, backend)) {
-      const ids = this.retire(state, "a service was taken out of the assignment", (s) => s.id === current!.id);
-      void this.flushRevokeQueue(ids).catch(() => undefined);
-      usable = false;
-    }
     if (usable && !this.needsRenewal(current!) && this.matchesCatalog(current!, backend)) return current;
     const fetching = this.fetch(backend, state, projectId, projectName, requested);
     if (usable && current) {
@@ -242,6 +247,9 @@ export class SessionManager {
         timeoutSignal(MINT_TIMEOUT_MS),
       );
     } catch (error) {
+      // Infisical refused the request (4xx): no session exists. Otherwise one may.
+      const status = error instanceof InfisicalError ? error.status : null;
+      if (status === null || status < 400 || status >= 500) this.onUncertainCreate();
       throw new VaultUnavailableError((error as Error).message);
     }
     const ttlMs = settings.sessionTtlHours * 3_600_000;
@@ -259,14 +267,15 @@ export class SessionManager {
       revoked: false,
       api: backend.api,
     };
-    // The connection or the assignment may have changed, or the sessions been revoked, while the
-    // session was fetched.
+    // The connection or the assignment may have changed, the sessions been revoked, or a newer
+    // catalog have taken a service out of what the assignment reaches, while the session was fetched.
     const now = this.backend;
     if (
       now?.api !== backend.api ||
       !sameList(assignedServices(now.settings, projectId), requested) ||
       this.epoch !== epoch ||
-      state.epoch !== projectEpoch
+      state.epoch !== projectEpoch ||
+      this.holdsMore(session, now)
     ) {
       session.revoked = true;
       this.revokeQueue.set(session.id, session);
@@ -404,10 +413,12 @@ export class SessionManager {
     const results = await Promise.allSettled(stale.map((s) => backend.api.revokeSession(s.id, signal)));
     const failed = results.filter((r) => r.status === "rejected").length;
     if (failed > 0) this.log(`could not revoke ${failed} leftover session(s)`);
-    return { revoked: stale.length - failed, failed };
+    // The list stops at its limit; more may be left, so the check counts as not done.
+    const more = found.length >= LIST_LIMIT ? 1 : 0;
+    return { revoked: stale.length - failed, failed: failed + more };
   }
 
-  status(projectId: string, settings: Settings | null): ProjectStatus {
+  status(projectId: string, settings: Settings | null): Omit<ProjectStatus, "untrusted"> {
     const state = this.projects.get(projectId);
     const assigned = settings ? assignedServices(settings, projectId) : [];
     const catalog = this.backend?.catalog.snapshot();

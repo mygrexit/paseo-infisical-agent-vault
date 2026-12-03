@@ -217,13 +217,14 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
   // Only fields that differ from what was saved count; typing the old value back is no change.
   const changed = draft && draftBase ? ALL_FIELDS.filter((k) => draft[k] !== draftBase[k]) : [];
   const unsaved = changed.length > 0;
-  // A draft with nothing changed is dropped, so saved values from elsewhere show up again.
+  // A draft with nothing changed is dropped, so saved values from elsewhere show up again. Not while
+  // saving: typing the old value back then is a change against what is being saved.
   useEffect(() => {
-    if (draft && !unsaved) {
+    if (draft && !unsaved && !saving) {
       setDraft(null);
       setDraftBase(null);
     }
-  }, [draft, unsaved]);
+  }, [draft, unsaved, saving]);
   // The identity form writes the credential paths; show them in Advanced unless the user is editing.
   const credentialPaths = values ? `${values.clientIdFile}\n${values.clientSecretFile}` : "";
   useEffect(() => {

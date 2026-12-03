@@ -166,7 +166,12 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     refreshCaIfDue(next);
     const key = connectionKey(next, credentialGeneration);
     if (key !== currentKey) {
-      if (manager.getBackend()) {
+      const old = manager.getBackend();
+      if (old) {
+        // No launch fetches a session with the old connection while its sessions are revoked, and
+        // the old client never logs in again: the credential files may soon hold another identity.
+        manager.setBackend(null);
+        old.api.retire?.();
         const r = await manager.revokeAll("the Infisical connection changed");
         if (r.revoked > 0) log(`revoked ${r.revoked} session(s) after a connection change`);
       }
@@ -201,6 +206,12 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
    * the list was read and every leftover revoked, so a short outage at start does not keep them.
    */
   let leftovers: { api: VaultApi; lastTry: number; running: boolean } | null = null;
+  // A session request without a clear answer may have created a session nobody knows the ID of;
+  // the next check, a few minutes later, revokes it.
+  manager.onUncertainCreate = () => {
+    const api = manager.getBackend()?.api;
+    if (api && leftovers?.api !== api) leftovers = { api, lastTry: now(), running: false };
+  };
   function checkLeftovers(): void {
     const pending = leftovers;
     if (!pending || pending.running || pending.api !== manager.getBackend()?.api) return;
@@ -226,18 +237,23 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
 
   // Paseo reruns the open hook of every live agent when the plugin starts. Hooks wait for the
   // first settings load, or they would reopen those agents without a session.
+  // A change that arrives while the first read is under way is newer than what that read returns.
+  let changed = false;
   const initialLoad: Promise<void> = Promise.all([settingsHandle.read(), proxyCa.load(), untrusted.load()])
     .then(([state]) => {
+      if (changed) return queue;
       if (state.status === "ready") enqueue(state.values as Settings);
       else log("the settings document is invalid; fix it in the plugin settings");
       return queue;
     })
     .catch((error: Error) => log(`could not read the settings: ${error.message}`));
   const unsubscribe = settingsHandle.subscribe((state) => {
+    changed = true;
     if (state.status === "ready") enqueue(state.values as Settings);
   });
 
   async function resolveWorkspace(paseo: PaseoApi, workspaceId: string): Promise<WorkspaceInfo> {
+    await untrusted.ready();
     const cached = workspaces.get(workspaceId);
     if (cached && now() - cached.at < 60_000) {
       return { ...cached, untrusted: cached.untrusted || untrusted.has(workspaceId) };
@@ -314,7 +330,13 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
         if (!used.proxyUrl || proxyUrlProblem(used.proxyUrl)) {
           throw new VaultUnavailableError("Set a valid proxy URL in the Agent Vault settings");
         }
-        return { session, projectId: ws.projectId, settings: used, caFile: await caFileFor(used) };
+        const caFile = await caFileFor(used);
+        // And again after waiting for the CA.
+        const after = manager.getBackend();
+        if (after?.api !== session.api || after.settings.proxyUrl !== used.proxyUrl || !manager.isLive(session)) {
+          throw new VaultUnavailableError("The Agent Vault settings changed during the start; start again");
+        }
+        return { session, projectId: ws.projectId, settings: after.settings, caFile };
       })();
       const result = await withTimeout(
         work,
@@ -413,13 +435,14 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     };
   });
 
-  server.handle(statusRpc, async ({ projectId }) => {
+  server.handle(statusRpc, async ({ projectId, workspaceId }) => {
     const backend = manager.getBackend();
     if (backend) {
       await withTimeout(backend.catalog.get(60_000), 5_000, "timeout").catch(() => undefined);
     }
     manager.prune();
-    return manager.status(projectId, settings);
+    // The plugin's own record counts too: it may hold a workspace whose metadata write failed.
+    return { ...manager.status(projectId, settings), untrusted: !!workspaceId && untrusted.has(workspaceId) };
   });
 
   server.handle(revokeRpc, async ({ projectId }) => {
@@ -527,7 +550,15 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     return credentialsStatus(state.status === "ready" ? (state.values as Settings) : null);
   });
 
-  server.handle(saveCredentialsRpc, async ({ clientId, clientSecret }) => {
+  /** One credential change at a time, so two saves cannot mix one's ID with the other's secret. */
+  let credentialChain: Promise<unknown> = Promise.resolve();
+  function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+    const next = credentialChain.then(work);
+    credentialChain = next.catch(() => undefined);
+    return next;
+  }
+
+  server.handle(saveCredentialsRpc, ({ clientId, clientSecret }) => oneAtATime(async () => {
     const state = await settingsHandle.read();
     if (state.status === "ready" && credentials.setByHand(state.values as Settings)) {
       throw new Error(
@@ -539,9 +570,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     log(`stored new client credentials in ${credentials.dir}`);
     credentialsChanged();
     return { ...stored, unrevoked };
-  });
+  }));
 
-  server.handle(deleteCredentialsRpc, async () => {
+  server.handle(deleteCredentialsRpc, () => oneAtATime(async () => {
     const unrevoked = await revokeBeforeCredentialChange();
     const removed = await credentials.remove();
     if (removed) {
@@ -549,7 +580,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       credentialsChanged();
     }
     return { removed, unrevoked };
-  });
+  }));
 
   const pruneTimer = setInterval(() => {
     manager.prune();

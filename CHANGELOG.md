@@ -16,7 +16,19 @@
 - Replacing or deleting credentials reports sessions that could not be revoked
 - The Infisical URL takes plain http only for localhost; error messages never repeat secrets
 - Switching off one service of a bundle no longer turns a left-out service into a clashing one
-- Edits typed while a save runs are kept
+- Edits typed while a save runs are kept, also when they go back to the saved value
+- No session is fetched with the old Infisical connection while its sessions are revoked, and the old client no
+  longer logs in again, so it cannot send newly stored credentials to the previous Infisical
+- A service taken out of a bundle is revoked from older sessions too, and from a session fetched meanwhile
+- A token goes to the proxy configured after the wait for its CA, not the one before
+- An unreadable `untrusted.json` blocks sessions until it can be read again; the panel shows workspaces blocked
+  only through this file
+- A newer settings change made during the start is no longer replaced by the first read
+- A session request without an answer is followed by a check for the session a few minutes later; the check for
+  leftovers repeats when Infisical lists more than 5,000
+- Secrets are removed from error messages before they are shortened
+- `npm run smoke` refuses a plain-http Infisical URL other than localhost, like the plugin
+- Credential saves and deletes run one at a time
 
 ## 1.0.1
 

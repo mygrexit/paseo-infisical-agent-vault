@@ -214,3 +214,13 @@ test("review: a hanging CA fetch does not cost a launch its session", async () =
   assert.ok(Date.now() - started < 3500);
   await stop();
 });
+
+test("review 2: a proxy change while a start waits for the CA does not give the token to the old proxy", async () => {
+  mock.delays = { "/_agent-vault/ca": 300 };
+  const { h, stop } = start();
+  const pending = h.runHook("agent.open.before", { request: openRequest() });
+  await settle(100);
+  h.setSettings({ proxyUrl: mock.url.replace("127.0.0.1", "localhost") });
+  assert.equal(await pending, undefined);
+  await stop();
+});

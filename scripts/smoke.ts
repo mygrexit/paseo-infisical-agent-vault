@@ -27,6 +27,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { bundleEntry, bundleGroups, expandEntries } from "../shared/assignment";
 import { findConflicts, hostKeys } from "../shared/hosts";
+import { infisicalUrlProblem } from "../shared/settings";
 import type { CatalogService } from "../shared/rpc";
 import { expandPath, readSecretFile } from "../server/credentials";
 import { proxyWithToken } from "../server/env";
@@ -134,6 +135,12 @@ async function main(): Promise<void> {
       console.error(`${name} must be a full address starting with https:// or http://`);
       process.exit(2);
     }
+  }
+  // The login sends the client secret: the same rule as in the plugin.
+  const urlProblem = infisicalUrlProblem(infisicalUrl);
+  if (urlProblem) {
+    console.error(`SMOKE_INFISICAL_URL: ${urlProblem}`);
+    process.exit(2);
   }
   const clientIdFile = env.SMOKE_CLIENT_ID_FILE || `${dir}/client-id`;
   const clientSecretFile = env.SMOKE_CLIENT_SECRET_FILE || `${dir}/client-secret`;

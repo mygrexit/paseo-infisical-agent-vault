@@ -232,7 +232,9 @@ No session is added to:
 - workspaces Paseo marks as untrusted (change requests from forks, Paseo 0.19 and later). The plugin remembers
   the mark in the workspace's metadata and in its own `untrusted.json`, because Paseo reports it only when the
   workspace is created. A fork workspace created while the plugin was not running is therefore not marked. After
-  you checked the code, *Allow sessions* in the panel lifts the mark.
+  you checked the code, *Allow sessions* in the panel lifts the mark. While `untrusted.json` exists but cannot be
+  read, no workspace gets a session. On Paseo 0.18.2 forks are not marked, so their workspaces get sessions like
+  any other.
 
 ## Sessions in Infisical
 
