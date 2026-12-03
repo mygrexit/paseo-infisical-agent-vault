@@ -11,7 +11,8 @@
  *   SMOKE_CLIENT_ID_FILE, SMOKE_CLIENT_SECRET_FILE, SMOKE_PROJECT_ID   override single values
  *   SMOKE_CA_FILE            the proxy's CA; fetched from the proxy when not set
  *   SMOKE_PROXY_CA_FILE      a CA for the TLS certificate of an https:// proxy itself, when the system
- *                            does not trust it
+ *                            does not trust it. Fetching the proxy's CA then needs it too: set
+ *                            SMOKE_CA_FILE, or run with NODE_EXTRA_CA_CERTS pointing at the same file
  *   SMOKE_BUNDLE             the bundle to open a session for; default the first one granted
  *   SMOKE_URL                the address to call through the proxy; default the first service's host
  *   SMOKE_DENIED_URL         an address no service covers; default https://example.com/
@@ -203,7 +204,9 @@ async function main(): Promise<void> {
       secrets.push(session.token);
       created.push(session);
       const missing = services.filter((s) => !session.services.includes(s));
+      const extra = session.services.filter((s) => !services.includes(s));
       if (missing.length > 0) fail("session", `Infisical left out ${missing.join(", ")}`);
+      else if (extra.length > 0) fail("session", `Infisical added ${extra.join(", ")}`);
       else pass("session", `bundle ${bundle}: ${services.join(", ")}${leftOut.length ? ` (${leftOut.length} left out)` : ""}`);
     } catch (error) {
       fail("session", (error as Error).message);
