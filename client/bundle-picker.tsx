@@ -10,6 +10,7 @@ import {
   entryLabel,
   expandEntries,
   isBundleEntry,
+  preferService,
   setSingleService,
   setWholeBundle,
   type BundleGroup,
@@ -157,6 +158,16 @@ export function BundlePicker({
             onValueChange={(value) => onChange((latest) => setWholeBundle(latest, bundle, value, services))}
           />
         </View>
+        {groupLeftOut.map((l) => (
+          <SettingsAction
+            key={`use-${l.service}`}
+            label={`Use ${l.service} instead`}
+            hint={`Takes ${l.service} as a single service, so it gets ${l.keys.join(", ")}; ${l.with} is left out instead`}
+            actionLabel="Use"
+            disabled={disabled}
+            onPress={() => onChange((latest) => preferService(latest, l.service, services))}
+          />
+        ))}
         <SettingsAction
           label="Single services"
           hint={isOpen ? undefined : whole ? "See what the bundle brings, or pick parts of it" : "Pick services one by one"}

@@ -109,7 +109,7 @@ export function bundleState(
  */
 export function describeAssignment(entries: readonly string[], catalog: readonly CatalogService[]): string {
   if (entries.length === 0) return "No services";
-  const { services, dropped } = expandEntries(entries, catalog);
+  const { services, dropped, leftOut } = expandEntries(entries, catalog);
   const reached = new Set(services);
   const parts: string[] = [];
   for (const group of bundleGroups(catalog)) {
@@ -120,6 +120,8 @@ export function describeAssignment(entries: readonly string[], catalog: readonly
     }
   }
   if (dropped.length > 0) parts.push(`not granted any more: ${dropped.map(entryLabel).join(", ")}`);
+  const out = new Set(leftOut.map((l) => l.service)).size;
+  if (out > 0) parts.push(`${out} ${out === 1 ? "service" : "services"} left out`);
   return parts.length > 0 ? parts.join(" · ") : "No services";
 }
 
@@ -175,4 +177,20 @@ export function setSingleService(
     out.push(entry);
   }
   return tidy(out);
+}
+
+/**
+ * Takes a service a bundle leaves out as a single service, so it wins its host. Single entries it
+ * clashes with are removed; services from other bundles that clash with it are then left out instead.
+ */
+export function preferService(entries: readonly string[], name: string, catalog: readonly Listed[]): string[] {
+  const service = catalog.find((s) => s.name === name);
+  if (!service) return tidy(entries);
+  const rivals = new Set(
+    conflictsWith(
+      service,
+      catalog.filter((s) => entries.includes(s.name)),
+    ).map((c) => c.b),
+  );
+  return tidy([...entries.filter((e) => !rivals.has(e)), name]);
 }

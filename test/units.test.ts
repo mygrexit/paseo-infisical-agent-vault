@@ -205,3 +205,31 @@ test("review: a bundle member that clashes with a chosen service is left out, no
   assert.deepEqual(r.leftOut, [{ service: "d", bundle: "one", with: "c", keys: ["api.example:443"] }]);
   assert.match(describeLeftOut(r.leftOut[0]), /d \(bundle one\) is left out: it shares api.example:443 with c/);
 });
+
+test("a left-out service can be taken instead of the one it clashes with", async () => {
+  const { expandEntries, describeAssignment, preferService } = await import("../shared/assignment");
+  const svc = (name: string, bundles: string[], hostPattern: string) => ({
+    name, type: "http" as const, description: null, hostPattern, allowedMethods: null, allowedPathPrefixes: null, bundles,
+  });
+  const catalog = [
+    svc("c", ["alpha"], "api.example"),
+    svc("d", ["beta"], "api.example"),
+    svc("e", ["beta"], "e.example"),
+    svc("f", ["alpha"], "f.example"),
+  ];
+  assert.match(describeAssignment(["bundle:beta", "c"], catalog), / · 1 service left out$/);
+
+  // The rival is a single entry: it goes, d takes its place.
+  const swapped = preferService(["bundle:beta", "c"], "d", catalog);
+  assert.deepEqual(swapped, ["bundle:beta", "d"]);
+  assert.deepEqual(expandEntries(swapped, catalog), { services: ["d", "e"], dropped: [], leftOut: [] });
+
+  // The rival comes with a whole bundle: that bundle stays, and leaves c out instead.
+  const both = ["bundle:alpha", "bundle:beta"];
+  assert.deepEqual(expandEntries(both, catalog).leftOut.map((l) => l.service), ["d"]);
+  const preferred = preferService(both, "d", catalog);
+  assert.deepEqual(preferred, ["bundle:alpha", "bundle:beta", "d"]);
+  const r = expandEntries(preferred, catalog);
+  assert.deepEqual(r.services, ["d", "e", "f"]);
+  assert.deepEqual(r.leftOut.map((l) => `${l.service}/${l.with}`), ["c/d"]);
+});
