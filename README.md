@@ -135,6 +135,9 @@ secret can do the same from anywhere Infisical accepts the login. Keep that reac
   get exactly the same variables, so a plugin reload does not reopen agents for nothing.
 - **Revocation:** when a project's assignment changes (in the settings or the panel), from the panel's
   *Revoke*, when the plugin stops, and at start for sessions an earlier run of this host left behind (for example after the daemon was killed).
+  A session that holds a service the assignment no longer reaches, such as one taken out of a whole bundle in
+  Infisical, is revoked at the next launch once the plugin has read the service list again. When credentials
+  are replaced or deleted while Infisical cannot be reached, the app says how many sessions stay valid.
 - **Running agents:** variables only apply at launch. After a change or expiry, running agents and terminals
   of the project lose access within about a minute. The panel then shows *Restart needed* with a button that
   reopens the project's agents (this interrupts a running step). Reopen terminals yourself.
@@ -155,6 +158,7 @@ Paseo does not remove it when you uninstall the plugin.
   under *Machine identity*. They reach the daemon in a plugin call of their own, never in the settings document, and are
   never sent back; the app shows only when they were stored. Paseo does not log the content of plugin calls.
 - `proxy-ca.pem` and `proxy-ca.json`: the CA fetched from the proxy and its fingerprint.
+- `untrusted.json`: the workspaces marked as untrusted (see [What a launch gets](#what-a-launch-gets)).
 
 **Who can read the credentials.** The files belong to the daemon user. Every process of that user can read them,
 and that includes every agent Paseo starts as that user. So storing the credentials here only protects them from
@@ -187,7 +191,7 @@ from *Proxies → Certificate Authority* in Infisical, put it where the agents s
 
 | Setting | Meaning |
 |---|---|
-| Infisical URL | `https://app.infisical.com` (default), `https://eu.infisical.com`, or your own instance |
+| Infisical URL | `https://app.infisical.com` (default), `https://eu.infisical.com`, or your own instance. Plain `http://` only for `localhost`, since the login sends the client secret. |
 | Agent Vault project ID | *Settings → General → Project ID* in the Agent Vault project |
 | Access | Client ID and secret of the identity, stored as files (see above) |
 | Proxy URL | Scheme, host and port. Infisical documents `http://<host>:17323`; `https://` needs TLS in front of the proxy. Without TLS the token crosses the network in clear text, so use plain HTTP only in a private network. |
@@ -226,15 +230,17 @@ No session is added to:
 - agents opened without a workspace (Paseo's internal helpers),
 - history-only opens,
 - workspaces Paseo marks as untrusted (change requests from forks, Paseo 0.19 and later). The plugin remembers
-  the mark in the workspace's metadata, because Paseo reports it only when the workspace is created. After you
-  checked the code, *Allow sessions* in the panel lifts it.
+  the mark in the workspace's metadata and in its own `untrusted.json`, because Paseo reports it only when the
+  workspace is created. A fork workspace created while the plugin was not running is therefore not marked. After
+  you checked the code, *Allow sessions* in the panel lifts the mark.
 
 ## Sessions in Infisical
 
 Each session carries the label `paseo <project name>` and the metadata `app=paseo`, `paseo-host=<host id>`,
 `paseo-project=<Paseo project id>` and, unless switched off, `paseo-project-name`. Label and metadata stay in
 Infisical's logs. The host ID (machine name plus a hash of the Paseo home) lets several daemons share one
-identity: at start each one revokes only its own leftovers.
+identity: at start each one revokes only its own leftovers. If Infisical cannot be reached then, the plugin
+tries again every five minutes.
 
 Revocation reaches the proxy within its poll interval (60 seconds by default). Revoking at stop is best
 effort: Paseo terminates a stopping plugin after two seconds. That is why the plugin also cleans up at start.

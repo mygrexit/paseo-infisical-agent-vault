@@ -46,6 +46,8 @@ export class MockInfisical {
   lockedOut = false;
   /** Answer logins with this status, such as 429 for a rate limit. */
   loginStatus: number | null = null;
+  /** Answer logins like a gateway that repeats the request body in its error. */
+  loginEcho = false;
   /** The CA this server hands out as an Agent Vault proxy at /_agent-vault/ca; null answers 404. */
   caPem: string | null = null;
   /** The mock's clock, replaceable for tests that move time forward. */
@@ -103,6 +105,7 @@ export class MockInfisical {
     if (req.method === "POST" && url.pathname === "/api/v1/auth/universal-auth/login") {
       this.loginAttempts++;
       if (this.loginStatus) return fail(this.loginStatus, "RateLimitExceeded", "Rate limit exceeded");
+      if (this.loginEcho) return fail(400, "BadRequest", `Rejected body ${JSON.stringify(body)}`);
       if (this.lockedOut) {
         return fail(401, "UnauthorizedError", "This identity auth method is temporarily locked, please try again later");
       }

@@ -199,7 +199,8 @@ export class InfisicalClient {
           signal,
         );
         if (!response.ok) {
-          const error = await toError(response, "Login to Infisical failed");
+          // A gateway may echo the request; the secret must not reach logs or the app.
+          const error = redact(await toError(response, "Login to Infisical failed"), [clientSecret, clientId]);
           // Refused credentials only; a rate limit (429) says nothing about them.
           if (response.status === 400 || response.status === 401 || response.status === 403) {
             for (const [k, v] of refusedLogins) if (this.now() - v.at >= LOGIN_RETRY_MS) refusedLogins.delete(k);
@@ -246,7 +247,7 @@ export class InfisicalClient {
         this.forgetLogin();
         continue;
       }
-      if (!response.ok) throw await toError(response, `Infisical refused ${describe(method, path)}`);
+      if (!response.ok) throw redact(await toError(response, `Infisical refused ${describe(method, path)}`), [token]);
       return response.json().catch(() => ({}));
     }
     throw new InfisicalError("Infisical rejected the access token twice", 401, null);
@@ -285,6 +286,13 @@ export class InfisicalClient {
 function describe(method: string, path: string): string {
   const clean = path.split("?")[0].replace(/\/sessions\/[^/]+\/revoke$/, "/sessions/…/revoke");
   return `${method} ${clean}`;
+}
+
+/** The error with every given value in its message replaced by `***`. */
+function redact(error: InfisicalError, values: readonly string[]): InfisicalError {
+  let message = error.message;
+  for (const value of values) if (value && value.length >= 8) message = message.split(value).join("***");
+  return message === error.message ? error : new InfisicalError(message, error.status, error.code);
 }
 
 async function toError(response: Response, fallback: string): Promise<InfisicalError> {

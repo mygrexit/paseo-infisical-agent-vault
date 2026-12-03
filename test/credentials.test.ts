@@ -57,7 +57,7 @@ test("stored credentials land in private files and only their paths come back", 
   assert.equal((await h.rpc("agent-vault.credentials", {})).storedAt, null);
   const stored = await h.rpc("agent-vault.credentials.save", { clientId: ` ${CLIENT_ID} `, clientSecret: CLIENT_SECRET + "\n" });
   const dir = join(dataDir, "credentials");
-  assert.deepEqual(Object.keys(stored).sort(), ["clientIdFile", "clientSecretFile", "storedAt"]);
+  assert.deepEqual(Object.keys(stored).sort(), ["clientIdFile", "clientSecretFile", "storedAt", "unrevoked"]);
   assert.equal(stored.clientIdFile, join(dir, "client-id"));
   assert.equal(readFileSync(stored.clientIdFile, "utf8"), CLIENT_ID + "\n");
   assert.equal(readFileSync(stored.clientSecretFile, "utf8"), CLIENT_SECRET + "\n");
@@ -116,12 +116,12 @@ test("replacing or deleting the credentials revokes this host's sessions", async
   assert.ok(again.AGENT_VAULT_PROXY, "the new credentials work");
   assert.equal(mock.activeSessions().length, 1);
 
-  assert.deepEqual(await h.rpc("agent-vault.credentials.delete", {}), { removed: true });
+  assert.deepEqual(await h.rpc("agent-vault.credentials.delete", {}), { removed: true, unrevoked: 0 });
   await settle(100);
   assert.equal(mock.activeSessions().length, 0, "delete revokes");
   assert.equal(existsSync(stored.clientSecretFile), false);
   assert.equal((await h.rpc("agent-vault.credentials", {})).storedAt, null);
-  assert.deepEqual(await h.rpc("agent-vault.credentials.delete", {}), { removed: false });
+  assert.deepEqual(await h.rpc("agent-vault.credentials.delete", {}), { removed: false, unrevoked: 0 });
   await stop();
 });
 
@@ -177,5 +177,17 @@ test("review: a test asked for after a change does not join a run that started b
   assert.equal(a, b, "same settings: same run");
   assert.notEqual(a, c, "new credentials: a run of its own");
   assert.equal(c.ok, true);
+  await stop();
+});
+
+test("hardening: deleting while Infisical is down reports the sessions it could not revoke", async () => {
+  const { h, stop, open } = start();
+  const stored = await h.rpc("agent-vault.credentials.save", { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET });
+  h.setSettings({ clientIdFile: stored.clientIdFile, clientSecretFile: stored.clientSecretFile });
+  await open();
+  mock.failAll = 503;
+  const r = await h.rpc("agent-vault.credentials.delete", {});
+  mock.failAll = null;
+  assert.deepEqual(r, { removed: true, unrevoked: 1 });
   await stop();
 });

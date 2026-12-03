@@ -67,6 +67,18 @@ export function CredentialsCard({
     [update, status.data],
   );
 
+  /** Sessions of the old credentials that could not be revoked stay valid; Infisical can still end them. */
+  const warnUnrevoked = useCallback(
+    (n: number) => {
+      if (n > 0) {
+        toast.error(
+          `${n === 1 ? "1 session" : `${n} sessions`} of the old credentials could not be revoked and stay valid until they expire. Revoke them in the Agent Vault project in Infisical.`,
+        );
+      }
+    },
+    [toast],
+  );
+
   const store = useCallback(async () => {
     const { clientId, clientSecret } = entered.current;
     if (!clientId.trim() || !clientSecret.trim()) {
@@ -76,6 +88,7 @@ export function CredentialsCard({
     setBusy(true);
     try {
       const stored = await saveCredentials({ clientId, clientSecret });
+      warnUnrevoked(stored.unrevoked);
       entered.current = { clientId: "", clientSecret: "" };
       setFormKey((k) => k + 1);
       setReplacing(false);
@@ -92,13 +105,14 @@ export function CredentialsCard({
       setBusy(false);
       void refresh();
     }
-  }, [saveCredentials, setPaths, toast, afterStore, refresh]);
+  }, [saveCredentials, setPaths, toast, afterStore, refresh, warnUnrevoked]);
 
   const remove = useCallback(async () => {
     setConfirmDelete(false);
     setBusy(true);
     try {
-      await deleteCredentials({});
+      const deleted = await deleteCredentials({});
+      warnUnrevoked(deleted.unrevoked);
       if (await setPaths(null)) toast.show("Credentials deleted", { variant: "success" });
       else toast.error("Deleted, but the settings could not be updated; clear the paths under Advanced.");
     } catch (error) {
@@ -107,7 +121,7 @@ export function CredentialsCard({
       setBusy(false);
       void refresh();
     }
-  }, [deleteCredentials, setPaths, toast, refresh]);
+  }, [deleteCredentials, setPaths, toast, refresh, warnUnrevoked]);
 
   const s = status.data;
   if (!s) {

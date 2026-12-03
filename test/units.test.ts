@@ -244,3 +244,12 @@ test("a left-out service can be taken instead of the one it clashes with", async
   assert.deepEqual(taken, ["bundle:beta", "d"]);
   assert.deepEqual(expandEntries(taken, wide).leftOut.map((l) => l.service), ["a-x"]);
 });
+
+test("hardening: the Infisical URL takes plain http only for this machine", async () => {
+  const { infisicalUrlProblem } = await import("../shared/settings");
+  assert.equal(infisicalUrlProblem("https://eu.infisical.com"), null);
+  assert.equal(infisicalUrlProblem("http://127.0.0.1:8080"), null);
+  assert.equal(infisicalUrlProblem("http://localhost:8080"), null);
+  assert.equal(infisicalUrlProblem("http://[::1]:8080"), null);
+  assert.match(infisicalUrlProblem("http://infisical.internal") ?? "", /https/);
+});

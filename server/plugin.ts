@@ -36,11 +36,14 @@ import { buildEnv } from "./env";
 import { InfisicalClient } from "./infisical";
 import { fetchProxyCa, ProxyCaStore, type FetchedCa } from "./proxy-ca";
 import { SessionManager, VaultUnavailableError, type LiveSession, type VaultApi } from "./sessions";
+import { UntrustedStore } from "./untrusted-store";
 
 const HOOK_BUDGET_MS = 10_000;
 const STOP_BUDGET_MS = 1_800;
 /** How long a launch waits for a CA fetch that is under way. */
 const CA_WAIT_MS = 2_000;
+/** How often the check for sessions an earlier run left behind is tried again after it failed. */
+const LEFTOVER_RETRY_MS = 5 * 60_000;
 
 
 export interface PluginDeps {
@@ -78,6 +81,18 @@ function connectionKey(s: Settings, generation: number): string {
   return JSON.stringify([s.infisicalUrl, s.projectId, s.clientIdFile, s.clientSecretFile, generation]);
 }
 
+/** An address for a message, without any user name or password in it. */
+function shownUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    url.username = "";
+    url.password = "";
+    return url.toString();
+  } catch {
+    return "An address";
+  }
+}
+
 function connectionProblems(s: Settings): string[] {
   const problems = missingConnectionSettings(s).map((m) => `Set the ${m}`);
   const checks = [
@@ -85,7 +100,7 @@ function connectionProblems(s: Settings): string[] {
     proxyUrlProblem(s.proxyUrl),
     ...s.gitUrls.map((u) => {
       const p = gitUrlProblem(u);
-      return p ? `${u}: ${p}` : null;
+      return p ? `${shownUrl(u)}: ${p}` : null;
     }),
   ];
   for (const c of checks) if (c) problems.push(c);
@@ -124,7 +139,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   );
   const credentials = new CredentialStore(dataDir);
   let credentialGeneration = 0;
-  const untrusted = new Set<string>();
+  const untrusted = new UntrustedStore(dataDir);
   const workspaces = new Map<string, WorkspaceInfo>();
   let settings: Settings | null = null;
   let currentKey: string | null = null;
@@ -166,12 +181,8 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       }
       const api = createApi(next);
       manager.setBackend({ settings: next, api, catalog: new Catalog((signal) => api.listServices(signal), now) });
-      void manager
-        .revokeLeftovers(timeoutSignal(20_000))
-        .then((n) => {
-          if (n > 0) log(`revoked ${n} session(s) left over from an earlier run`);
-        })
-        .catch((error: Error) => log(`could not check for leftover sessions: ${error.message}`));
+      leftovers = { api, lastTry: 0, running: false };
+      checkLeftovers();
       return;
     }
     settings = next;
@@ -185,6 +196,28 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     }
   }
 
+  /**
+   * Revokes sessions an earlier run of this host left behind. Tried again every few minutes until
+   * the list was read and every leftover revoked, so a short outage at start does not keep them.
+   */
+  let leftovers: { api: VaultApi; lastTry: number; running: boolean } | null = null;
+  function checkLeftovers(): void {
+    const pending = leftovers;
+    if (!pending || pending.running || pending.api !== manager.getBackend()?.api) return;
+    pending.running = true;
+    pending.lastTry = now();
+    void manager
+      .revokeLeftovers(timeoutSignal(20_000))
+      .then((r) => {
+        if (r.revoked > 0) log(`revoked ${r.revoked} session(s) left over from an earlier run`);
+        if (r.failed === 0 && leftovers === pending) leftovers = null;
+      })
+      .catch((error: Error) => log(`could not check for leftover sessions: ${error.message}`))
+      .finally(() => {
+        pending.running = false;
+      });
+  }
+
   function enqueue(next: Settings): void {
     queue = queue.then(() => (stopped ? undefined : apply(next))).catch((error: Error) => {
       log(`could not apply settings: ${error.message}`);
@@ -193,7 +226,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
 
   // Paseo reruns the open hook of every live agent when the plugin starts. Hooks wait for the
   // first settings load, or they would reopen those agents without a session.
-  const initialLoad: Promise<void> = Promise.all([settingsHandle.read(), proxyCa.load()])
+  const initialLoad: Promise<void> = Promise.all([settingsHandle.read(), proxyCa.load(), untrusted.load()])
     .then(([state]) => {
       if (state.status === "ready") enqueue(state.values as Settings);
       else log("the settings document is invalid; fix it in the plugin settings");
@@ -271,10 +304,17 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
         }
         const session = await manager.acquire(ws.projectId, ws.projectName);
         if (!session) return null;
-        if (!current.proxyUrl || proxyUrlProblem(current.proxyUrl)) {
+        // The settings may have changed while the session was fetched: the token only goes to the
+        // proxy of the connection that issued it, as configured now.
+        const live = manager.getBackend();
+        if (!live || live.api !== session.api) {
+          throw new VaultUnavailableError("The Infisical connection changed during the start; start again");
+        }
+        const used = live.settings;
+        if (!used.proxyUrl || proxyUrlProblem(used.proxyUrl)) {
           throw new VaultUnavailableError("Set a valid proxy URL in the Agent Vault settings");
         }
-        return { session, projectId: ws.projectId, caFile: await caFileFor(current) };
+        return { session, projectId: ws.projectId, settings: used, caFile: await caFileFor(used) };
       })();
       const result = await withTimeout(
         work,
@@ -284,11 +324,11 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       if (!result) return null;
       const built = buildEnv(
         {
-          proxyUrl: current.proxyUrl,
+          proxyUrl: result.settings.proxyUrl,
           token: result.session.token,
           caFile: result.caFile,
-          gitUrls: current.gitUrls,
-          generalProxy: current.generalProxy,
+          gitUrls: result.settings.gitUrls,
+          generalProxy: result.settings.generalProxy,
           hostKeys: result.session.hostKeys,
         },
         incoming,
@@ -329,12 +369,17 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     }),
     server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
       if ((workspace as { untrusted?: boolean }).untrusted !== true) return;
-      untrusted.add(workspace.id);
-      // Remember it across restarts; Paseo tells plugins only at creation.
-      await paseo.workspaces
-        .ref(workspace.id)
-        .setMetadata({ [UNTRUSTED_KEY]: true })
-        .catch((error: Error) => log(`could not mark workspace ${workspace.id} untrusted: ${error.message}`));
+      // Remember it across restarts in two places; Paseo tells plugins only at creation.
+      const [file, metadata] = await Promise.allSettled([
+        untrusted.add(workspace.id),
+        paseo.workspaces.ref(workspace.id).setMetadata({ [UNTRUSTED_KEY]: true }),
+      ]);
+      if (file.status === "rejected" && metadata.status === "rejected") {
+        log(
+          `could not record workspace ${workspace.id} as untrusted; it gets no session until the plugin restarts: ` +
+            `${(file.reason as Error).message}`,
+        );
+      }
     }),
     server.addHook("agent.close.after", async ({ agent }) => {
       manager.untrackAgent(agent.id);
@@ -401,9 +446,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   });
 
   server.handle(trustRpc, async ({ workspaceId }, { paseo }) => {
-    untrusted.delete(workspaceId);
-    workspaces.delete(workspaceId);
     await paseo.workspaces.ref(workspaceId).setMetadata({ [UNTRUSTED_KEY]: null });
+    await untrusted.delete(workspaceId);
+    workspaces.delete(workspaceId);
     log(`workspace ${workspaceId} allowed to get sessions`);
     return { ok: true };
   });
@@ -463,11 +508,12 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
    * Revokes this host's sessions while the old credentials are still on disk: once the files are
    * replaced or gone, the old client could not log in again to revoke them.
    */
-  async function revokeBeforeCredentialChange(): Promise<void> {
-    if (!settings || !credentials.inUse(settings) || !manager.getBackend()) return;
+  async function revokeBeforeCredentialChange(): Promise<number> {
+    if (!settings || !credentials.inUse(settings) || !manager.getBackend()) return 0;
     const r = await manager.revokeAll("the credentials changed", timeoutSignal(10_000));
     if (r.revoked > 0) log(`revoked ${r.revoked} session(s) before changing the credentials`);
     if (r.failed > 0) log(`${r.failed} session(s) could not be revoked before changing the credentials`);
+    return r.failed;
   }
 
   /** New or deleted credentials: drop sessions and the login of the old ones, as on a connection change. */
@@ -488,27 +534,28 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
         "The credential files are set by hand under Advanced. Clear both paths there to store the credentials here.",
       );
     }
-    await revokeBeforeCredentialChange();
+    const unrevoked = await revokeBeforeCredentialChange();
     const stored = await credentials.save(clientId, clientSecret);
     log(`stored new client credentials in ${credentials.dir}`);
     credentialsChanged();
-    return stored;
+    return { ...stored, unrevoked };
   });
 
   server.handle(deleteCredentialsRpc, async () => {
-    await revokeBeforeCredentialChange();
+    const unrevoked = await revokeBeforeCredentialChange();
     const removed = await credentials.remove();
     if (removed) {
       log(`deleted the stored client credentials in ${credentials.dir}`);
       credentialsChanged();
     }
-    return { removed };
+    return { removed, unrevoked };
   });
 
   const pruneTimer = setInterval(() => {
     manager.prune();
     refreshCaIfDue(settings);
     void manager.flushRevokeQueue().catch(() => undefined);
+    if (leftovers && now() - leftovers.lastTry >= LEFTOVER_RETRY_MS) checkLeftovers();
   }, deps.pruneIntervalMs ?? 30_000);
   pruneTimer.unref?.();
 
