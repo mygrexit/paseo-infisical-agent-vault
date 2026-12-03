@@ -22,7 +22,7 @@ import { CATALOG_KEY } from "./keys";
 import { ProjectsSection } from "./project-services";
 import { useProxyCaRows } from "./proxy-ca";
 import { useSettingsUpdater, useVaultSettings } from "./settings-store";
-import { count, StatusPill, type Tone } from "./visuals";
+import { AttentionCard, count, StatusPill, type Tone } from "./visuals";
 
 const GUIDE = "https://github.com/mygrexit/paseo-infisical-agent-vault#set-up";
 
@@ -39,7 +39,7 @@ function toDraft(v: Settings): Draft {
     clientSecretFile: v.clientSecretFile,
     proxyUrl: v.proxyUrl,
     caFile: v.caFile,
-    gitUrls: v.gitUrls.join("\n"),
+    gitUrls: v.gitUrls.join(", "),
     sessionTtlHours: String(v.sessionTtlHours),
   };
 }
@@ -96,6 +96,9 @@ function draftProblems(d: Draft): Record<string, string | null> {
     gitUrls: git.length > 0 ? git.join("; ") : null,
   };
 }
+
+/** Unsaved edits per host, kept while the plugin is loaded. */
+const keptDrafts = new Map<string, { draft: Draft; base: Draft }>();
 
 const EMPTY_PATHS = { clientIdFile: "", clientSecretFile: "" } as Settings;
 
@@ -155,10 +158,17 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
   const catalog = useQuery({ queryKey: CATALOG_KEY, queryFn: () => getCatalog({}) });
   const projectRefs = useProjects({ hosts: [host.id] }) as ReadonlyArray<{ id: string }>;
   const connectionTest = useConnectionTest();
-  const [draft, setDraft] = useState<Draft | null>(null);
+  // A draft outlives leaving the page: settings screens get no "leave anyway?" prompt from Paseo, so
+  // unsaved edits are kept until saved or discarded and shown again on return.
+  const kept = keptDrafts.get(host.id);
+  const [draft, setDraft] = useState<Draft | null>(kept?.draft ?? null);
   // The saved values the draft started from: a save writes only the fields edited since, so it
   // does not undo what the credentials form or another client saved in the meantime.
-  const [draftBase, setDraftBase] = useState<Draft | null>(null);
+  const [draftBase, setDraftBase] = useState<Draft | null>(kept?.base ?? null);
+  useEffect(() => {
+    if (draft && draftBase) keptDrafts.set(host.id, { draft, base: draftBase });
+    else keptDrafts.delete(host.id);
+  }, [draft, draftBase, host.id]);
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -312,8 +322,9 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
     const fields = changed.filter((k) => SECTION_FIELDS[section].includes(k));
     if (fields.length === 0) return null;
     return (
-      <SettingsCard>
+      <AttentionCard theme={theme}>
         <SettingsAction
+          key="save"
           label="Not saved yet"
           error={labels(fields)}
           hint={revokes(fields) ? "Saving revokes every session of this host" : undefined}
@@ -322,12 +333,13 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
           onPress={() => void save(fields)}
         />
         <SettingsAction
+          key="discard"
           label="Go back to the saved values"
           actionLabel="Discard"
           disabled={saving}
           onPress={() => discard(fields)}
         />
-      </SettingsCard>
+      </AttentionCard>
     );
   };
   const knownProjects = new Set(projectRefs.map((r) => r.id));
@@ -361,20 +373,28 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
           />
         </SettingsCard>
         {/* Always in place, so typing further down does not push the page around. */}
-        <SettingsCard>
-          <SettingsAction
-            label={unsaved ? count(changed.length, "unsaved change") : "All changes saved"}
-            hint={
-              unsaved
-                ? `${labels(changed)}.${revokes(changed) ? " Saving revokes every session of this host." : ""}`
-                : "Typed values apply when you save; switches apply right away"
-            }
-            error={unsaved ? "Not saved" : null}
-            actionLabel={saveLabel}
-            disabled={!unsaved || saving}
-            onPress={() => void save()}
-          />
-        </SettingsCard>
+        {unsaved ? (
+          <AttentionCard theme={theme}>
+            <SettingsAction
+              label={`You have ${count(changed.length, "unsaved change")}`}
+              hint={`${labels(changed)}. Kept when you leave this page, but nothing applies until you save.${revokes(changed) ? " Saving revokes every session of this host." : ""}`}
+              error="Not saved"
+              actionLabel={saveLabel}
+              disabled={saving}
+              onPress={() => void save()}
+            />
+          </AttentionCard>
+        ) : (
+          <SettingsCard>
+            <SettingsAction
+              label="All changes saved"
+              hint="Typed values apply when you save; switches apply right away"
+              actionLabel={saveLabel}
+              disabled
+              onPress={() => undefined}
+            />
+          </SettingsCard>
+        )}
       </SettingsSection>
 
       <SettingsSection title="Projects" info={PROJECTS_INFO}>
@@ -512,7 +532,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
               {caRows}
               <SettingsInput
                 label="Git addresses through the proxy"
-                hint="One per line, such as https://github.com/acme/. Other addresses connect directly. Needs Git 2.31 or later."
+                hint="Separate several with commas, such as https://github.com/acme/, https://git.example.com/. Other addresses connect directly. Needs Git 2.31 or later."
                 initialValue={current.gitUrls}
                 onChangeText={edit("gitUrls")}
                 error={problems.gitUrls}

@@ -1,7 +1,7 @@
 {
   "name": "paseo-infisical-agent-vault",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.1",
   "description": "Paseo plugin: per-project, short-lived Infisical Agent Vault sessions for agents and terminals",
   "license": "MIT",
   "type": "module",

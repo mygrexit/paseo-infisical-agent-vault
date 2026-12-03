@@ -1,3 +1,4 @@
+import { Children, isValidElement, type ReactNode } from "react";
 import { Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 
@@ -75,4 +76,31 @@ export function CoverageBand({
 /** "1 service", "9 services". */
 export function count(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
+}
+
+/**
+ * A settings card outlined in the danger color, for state that is lost unless the user acts, such
+ * as unsaved changes. Rows inside get the same dividers as in a settings card.
+ */
+export function AttentionCard({ theme, children }: { theme: PluginTheme; children: ReactNode }) {
+  return (
+    <View
+      style={{
+        borderWidth: 1,
+        borderColor: theme.colors.statusDanger,
+        borderRadius: 8,
+        overflow: "hidden",
+        backgroundColor: theme.colors.surface1,
+      }}
+    >
+      {Children.toArray(children).map((child, index) => (
+        <View
+          key={isValidElement(child) && child.key !== null ? child.key : index}
+          style={index ? { borderTopWidth: 1, borderTopColor: theme.colors.border } : undefined}
+        >
+          {child}
+        </View>
+      ))}
+    </View>
+  );
 }
