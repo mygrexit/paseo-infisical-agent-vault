@@ -249,6 +249,20 @@ The tests run without network against a stand-in for the Infisical API (`test/mo
 [docs/infisical-api.md](docs/infisical-api.md) lists the Infisical behavior the plugin relies on, as checked
 against Infisical Cloud.
 
+`npm run smoke` checks that behavior against a real Infisical and proxy: login, service list, a session with
+one whole bundle, a request the proxy brokers and one it refuses, the host conflict between two services, and
+revocation. Use a test identity with test bundles; the script revokes every session it opens and never prints
+tokens or secrets.
+
+```bash
+SMOKE_INFISICAL_URL=https://eu.infisical.com \
+SMOKE_PROXY_URL=https://proxy.example.com:17324 \
+npm run smoke
+```
+
+It reads `client-id`, `client-secret` and `project-id` from `~/.config/paseo-agent-vault` (or
+`SMOKE_CREDENTIALS_DIR`). The other settings are listed at the top of [scripts/smoke.ts](scripts/smoke.ts).
+
 ## License
 
 [MIT](LICENSE)
