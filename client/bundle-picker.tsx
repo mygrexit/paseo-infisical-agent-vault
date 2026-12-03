@@ -100,6 +100,23 @@ export function BundlePicker({
     );
   };
 
+  /** What "Use … instead" changes: single entries it removes and services then left out. */
+  const preferHint = (name: string) => {
+    const after = preferService(entries, name, services);
+    const removed = entries.filter((e) => !isBundleEntry(e) && !after.includes(e));
+    const before = new Set(leftOut.map((x) => x.service));
+    const nowOut = [...new Set(expandEntries(after, services).leftOut.map((x) => x.service))].filter(
+      (n) => !before.has(n),
+    );
+    return [
+      `Takes ${name} as a single service`,
+      removed.length > 0 ? `removes ${names(removed)} from this list` : "",
+      nowOut.length > 0 ? `${names(nowOut)} ${nowOut.length === 1 ? "is" : "are"} then left out` : "",
+    ]
+      .filter(Boolean)
+      .join("; ");
+  };
+
   const card = (group: BundleGroup) => {
     const key = group.bundle ?? "";
     const { whole, on, total } = bundleState(group, entries, reached);
@@ -162,10 +179,17 @@ export function BundlePicker({
           <SettingsAction
             key={`use-${l.service}`}
             label={`Use ${l.service} instead`}
-            hint={`Takes ${l.service} as a single service, so it gets ${l.keys.join(", ")}; ${l.with} is left out instead`}
+            hint={preferHint(l.service)}
             actionLabel="Use"
             disabled={disabled}
-            onPress={() => onChange((latest) => preferService(latest, l.service, services))}
+            onPress={() =>
+              onChange((latest) =>
+                // Only while it is still left out in the saved list; another change may have solved it.
+                expandEntries(latest, services).leftOut.some((x) => x.service === l.service)
+                  ? preferService(latest, l.service, services)
+                  : [...latest],
+              )
+            }
           />
         ))}
         <SettingsAction
