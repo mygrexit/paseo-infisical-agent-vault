@@ -168,7 +168,7 @@ from *Proxies → Certificate Authority* in Infisical, put it where the agents s
 | Agent Vault project ID | *Settings → General → Project ID* in the Agent Vault project |
 | Access | Client ID and secret of the identity, stored as files (see above) |
 | Proxy URL | Scheme, host and port. Infisical documents `http://<host>:17323`; `https://` needs TLS in front of the proxy. Without TLS the token crosses the network in clear text, so use plain HTTP only in a private network. |
-| Git addresses | Address prefixes Git should reach through the proxy, one per line, such as `https://github.com/acme/`. Needs Git 2.31 or later inside the agents' environment. |
+| Git addresses | Address prefixes Git should reach through the proxy, separated by commas, such as `https://github.com/acme/`. Needs Git 2.31 or later inside the agents' environment. |
 | Session lifetime | Hours, default 24 |
 | When no session can be fetched | *Start without services* (default; no access is the safe state, the panel shows the error) or *Refuse the start* |
 | Also set as general proxy | Off by default; see below |

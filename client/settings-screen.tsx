@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useProjects, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
@@ -22,7 +22,7 @@ import { CATALOG_KEY } from "./keys";
 import { ProjectsSection } from "./project-services";
 import { useProxyCaRows } from "./proxy-ca";
 import { useSettingsUpdater, useVaultSettings } from "./settings-store";
-import { count, StatusPill, type Tone } from "./visuals";
+import { AttentionCard, count, StatusPill, type Tone } from "./visuals";
 
 const GUIDE = "https://github.com/mygrexit/paseo-infisical-agent-vault#set-up";
 
@@ -39,7 +39,7 @@ function toDraft(v: Settings): Draft {
     clientSecretFile: v.clientSecretFile,
     proxyUrl: v.proxyUrl,
     caFile: v.caFile,
-    gitUrls: v.gitUrls.join("\n"),
+    gitUrls: v.gitUrls.join(", "),
     sessionTtlHours: String(v.sessionTtlHours),
   };
 }
@@ -97,6 +97,24 @@ function draftProblems(d: Draft): Record<string, string | null> {
   };
 }
 
+/**
+ * Unsaved edits per host, kept while the plugin is loaded: only the edited fields and the saved
+ * values they started from, so fields nobody edited show what is saved when the page opens again.
+ */
+const keptDrafts = new Map<string, { edits: Partial<Draft>; base: Partial<Draft> }>();
+
+function keepDraft(hostId: string, draft: Draft | null, base: Draft | null): void {
+  const edited = draft && base ? ALL_FIELDS.filter((k) => draft[k] !== base[k]) : [];
+  if (!draft || !base || edited.length === 0) {
+    keptDrafts.delete(hostId);
+    return;
+  }
+  keptDrafts.set(hostId, {
+    edits: Object.fromEntries(edited.map((k) => [k, draft[k]])),
+    base: Object.fromEntries(edited.map((k) => [k, base[k]])),
+  });
+}
+
 const EMPTY_PATHS = { clientIdFile: "", clientSecretFile: "" } as Settings;
 
 function hostOf(url: string): string {
@@ -146,7 +164,12 @@ function headline(
   };
 }
 
-export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
+export function SettingsScreen(props: PluginSurfaceProps) {
+  // One instance per host, so a kept draft never moves to another host's page.
+  return <HostSettings key={props.host.id} {...props} />;
+}
+
+function HostSettings({ theme, host }: PluginSurfaceProps) {
   const settings = useVaultSettings();
   const update = useSettingsUpdater(settings);
   const toast = useToast();
@@ -168,6 +191,23 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
   const [formKey, setFormKey] = useState(0);
 
   const values = settings.status === "ready" ? (settings.values as Settings) : null;
+  // Settings screens get no "leave anyway?" prompt from Paseo, so unsaved edits are kept when the
+  // page closes and put back over the current saved values when it opens again.
+  const restored = useRef(false);
+  useEffect(() => {
+    if (restored.current || !values) return;
+    restored.current = true;
+    const kept = keptDrafts.get(host.id);
+    if (!kept) return;
+    const now = toDraft(values);
+    setDraft({ ...now, ...kept.edits });
+    setDraftBase({ ...now, ...kept.base });
+    setShowSetup(true);
+    setFormKey((k) => k + 1);
+  }, [values, host.id]);
+  useEffect(() => {
+    if (restored.current) keepDraft(host.id, draft, draftBase);
+  }, [draft, draftBase, host.id]);
   const caRows = useProxyCaRows(values?.proxyUrl ?? "", values?.caFile ?? "");
   const credentials = useCredentialStatus(values ?? EMPTY_PATHS);
   const current = draft ?? (values ? toDraft(values) : null);
@@ -234,19 +274,22 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
       setSaving(false);
       if (ok) {
         const rest = ALL_FIELDS.filter((k) => !fields.includes(k) && draft[k] !== base[k]);
+        // The page may be closed by now; the kept draft must not bring saved edits back.
+        const newBase = { ...base, ...Object.fromEntries(fields.map((k) => [k, draft[k]])) };
+        keepDraft(host.id, rest.length === 0 ? null : draft, newBase);
         if (rest.length === 0) {
           setDraft(null);
           setDraftBase(null);
           setFormKey((k) => k + 1);
         } else {
           // The saved fields now match; the rest stays unsaved.
-          setDraftBase({ ...base, ...Object.fromEntries(fields.map((k) => [k, draft[k]])) });
+          setDraftBase(newBase);
         }
         toast.show("Saved", { variant: "success" });
         setTimeout(() => void refreshCatalog(), 500);
       } else toast.error("Could not save the settings");
     },
-    [draft, draftBase, update, toast, refreshCatalog],
+    [draft, draftBase, update, toast, refreshCatalog, host.id],
   );
 
   /** Drops the edits to the given fields; the inputs show the saved values again. */
@@ -312,8 +355,9 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
     const fields = changed.filter((k) => SECTION_FIELDS[section].includes(k));
     if (fields.length === 0) return null;
     return (
-      <SettingsCard>
+      <AttentionCard theme={theme}>
         <SettingsAction
+          key="save"
           label="Not saved yet"
           error={labels(fields)}
           hint={revokes(fields) ? "Saving revokes every session of this host" : undefined}
@@ -322,12 +366,13 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
           onPress={() => void save(fields)}
         />
         <SettingsAction
+          key="discard"
           label="Go back to the saved values"
           actionLabel="Discard"
           disabled={saving}
           onPress={() => discard(fields)}
         />
-      </SettingsCard>
+      </AttentionCard>
     );
   };
   const knownProjects = new Set(projectRefs.map((r) => r.id));
@@ -361,20 +406,19 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
           />
         </SettingsCard>
         {/* Always in place, so typing further down does not push the page around. */}
-        <SettingsCard>
+        <AttentionCard theme={theme} tone={unsaved ? "danger" : "neutral"}>
           <SettingsAction
-            label={unsaved ? count(changed.length, "unsaved change") : "All changes saved"}
+            label={unsaved ? `You have ${count(changed.length, "unsaved change")}` : "All changes saved"}
             hint={
               unsaved
-                ? `${labels(changed)}.${revokes(changed) ? " Saving revokes every session of this host." : ""}`
+                ? `${labels(changed)}. Kept while Paseo stays open.${revokes(changed) ? " Saving revokes every session of this host." : ""}`
                 : "Typed values apply when you save; switches apply right away"
             }
-            error={unsaved ? "Not saved" : null}
             actionLabel={saveLabel}
             disabled={!unsaved || saving}
             onPress={() => void save()}
           />
-        </SettingsCard>
+        </AttentionCard>
       </SettingsSection>
 
       <SettingsSection title="Projects" info={PROJECTS_INFO}>
@@ -512,7 +556,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
               {caRows}
               <SettingsInput
                 label="Git addresses through the proxy"
-                hint="One per line, such as https://github.com/acme/. Other addresses connect directly. Needs Git 2.31 or later."
+                hint="Separate several with commas, such as https://github.com/acme/, https://git.example.com/. Other addresses connect directly. Needs Git 2.31 or later."
                 initialValue={current.gitUrls}
                 onChangeText={edit("gitUrls")}
                 error={problems.gitUrls}
