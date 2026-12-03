@@ -39,6 +39,6 @@ For a class, do not only patch the instance:
 | Class | How it is handled |
 |---|---|
 | State read at one point of an async flow and used at a later one (settings, connection, revocations changing during a launch) | Planned: one settings snapshot per launch, and changes of connection, credentials and revocations that never interleave with launches. Until then, guards in `server/sessions.ts` and `server/plugin.ts`. |
-| Assignment combinations that end in two services on one host | `expandEntries` leaves clashing bundle members out. Planned: invariant tests over generated catalogs and assignments. |
+| Assignment combinations that end in two services on one host | `expandEntries` leaves clashing bundle members out; the picker never makes two single entries on one host. Property tests over generated catalogs and assignments check this (`test/assignment.properties.test.ts`). |
 | Secrets in messages (errors, logs, RPC answers) | Errors are built in one place (`toError` in `server/infisical.ts`), which removes secrets before shortening. Never log request or response objects whole. |
 | Unknown or unreadable state (settings not loaded, record not readable) | Fail closed where it decides about access: no session rather than one that may be wrong. |
