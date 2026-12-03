@@ -154,7 +154,8 @@ export function setWholeBundle(
 
 /**
  * Switches one service on or off. Off also turns every whole bundle that holds it into single
- * entries for its other services, so the rest of that bundle stays assigned.
+ * entries for its other services, so the rest of that bundle stays assigned. Members the bundle
+ * left out for a host clash are not taken over: as single entries they would clash for real.
  */
 export function setSingleService(
   entries: readonly string[],
@@ -163,6 +164,7 @@ export function setSingleService(
   catalog: readonly Listed[],
 ): string[] {
   if (on) return tidy([...entries, name]);
+  const leftOut = expandEntries(entries, catalog).leftOut;
   const out: string[] = [];
   for (const entry of entries) {
     if (entry === name) continue;
@@ -170,7 +172,8 @@ export function setSingleService(
       const bundle = bundleOf(entry);
       const members = catalog.filter((s) => s.bundles.includes(bundle)).map((s) => s.name);
       if (members.includes(name)) {
-        out.push(...members.filter((m) => m !== name));
+        const skipped = new Set(leftOut.filter((l) => l.bundle === bundle).map((l) => l.service));
+        out.push(...members.filter((m) => m !== name && !skipped.has(m)));
         continue;
       }
     }

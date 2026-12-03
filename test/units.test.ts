@@ -207,7 +207,7 @@ test("review: a bundle member that clashes with a chosen service is left out, no
 });
 
 test("a left-out service can be taken instead of the one it clashes with", async () => {
-  const { expandEntries, describeAssignment, preferService } = await import("../shared/assignment");
+  const { expandEntries, describeAssignment, preferService, setSingleService } = await import("../shared/assignment");
   const svc = (name: string, bundles: string[], hostPattern: string) => ({
     name, type: "http" as const, description: null, hostPattern, allowedMethods: null, allowedPathPrefixes: null, bundles,
   });
@@ -232,6 +232,11 @@ test("a left-out service can be taken instead of the one it clashes with", async
   const r = expandEntries(preferred, catalog);
   assert.deepEqual(r.services, ["d", "e", "f"]);
   assert.deepEqual(r.leftOut.map((l) => `${l.service}/${l.with}`), ["c/d"]);
+
+  // Switching off another member keeps the left-out one out, rather than making it a clashing single.
+  const rest = setSingleService(["bundle:beta", "c"], "e", false, catalog);
+  assert.deepEqual(rest, ["c"]);
+  assert.deepEqual(expandEntries(rest, catalog).services, ["c"]);
 
   // A service on two hosts displaces a single entry and leaves a bundle member out.
   const wide = [svc("c", [], "h1.example"), svc("d", ["beta"], "h1.example, h2.example"), svc("a-x", ["beta"], "h2.example")];
