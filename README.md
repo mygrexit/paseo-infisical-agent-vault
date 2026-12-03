@@ -16,6 +16,10 @@ Infisical dashboard and put them on the host. With it, you pick the access bundl
 every agent, terminal and setup command started in that project gets a fresh session for exactly those
 services.
 
+Per-project separation is a security boundary only when agents run isolated, in separate containers or as
+separate users. On a shared user it keeps projects tidy, nothing more; see
+[Separation](#separation-read-this-first).
+
 ## Set up
 
 You need Paseo 0.18.2 or later with plugins switched on (`"pluginsEnabled": true` in the daemon's
@@ -92,6 +96,25 @@ credential files, and the assignment is a convenience, not a boundary.
 
 The plugin is no sandbox. Paseo runs plugins unsandboxed as the daemon user. Anyone who can manage the Paseo
 daemon (everyone with its password) can change the assignment.
+
+## Harden the host identity
+
+The machine identity can open sessions for every service in the bundles granted to it. Whoever holds its client
+secret can do the same from anywhere Infisical accepts the login. Keep that reach small:
+
+- **Trusted IPs.** Open the identity, then *Authentication → Universal Auth* and edit it. Set *Client Secret
+  Trusted IPs* and *Access Token Trusted IPs* to the address the daemon host reaches Infisical from (a single IP
+  or a small range) instead of `0.0.0.0/0`. A copied secret then does not work from anywhere else.
+- **Least-privilege bundles.** Grant the host identity only the bundles its projects need, and prefer small
+  bundles of related services over one bundle with everything. Give each host its own identity, so revoking one
+  host does not touch the others. Keep read-only and writing services for the same API in separate bundles, so a
+  project that only reads does not get write access along with them.
+- **Short-lived, rotated secrets.** Give client secrets a TTL (such as 90 days) when you create them. To
+  rotate, create a new secret, click *Replace* under *Machine identity* in the plugin settings and store it,
+  wait for *Connected*, then revoke the old secret in Infisical. Replacing revokes the host's sessions, so
+  running agents need a restart.
+- **Lockout.** Keep Universal Auth's lockout after failed logins switched on; the plugin stops retrying refused
+  credentials for a minute so it does not trigger the lockout itself.
 
 ## What it does
 
