@@ -1,0 +1,9 @@
+{
+  "id": "agent-vault",
+  "name": "Agent Vault",
+  "description": "Short-lived Infisical Agent Vault sessions for agents and terminals, chosen per project",
+  "icon": "assets/icon.png",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}

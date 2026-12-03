@@ -1,0 +1,534 @@
+import { after, before, beforeEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { createPlugin } from "../server/plugin";
+import { InfisicalClient, InfisicalError, forgetRefusedLogins } from "../server/infisical";
+import { CLIENT_ID, CLIENT_SECRET, MockInfisical, PROJECT_ID } from "./mock-infisical";
+import { createHarness, openRequest, settle } from "./harness";
+
+let mock: MockInfisical;
+
+before(async () => {
+  mock = await new MockInfisical().start();
+});
+after(async () => {
+  await mock.stop();
+});
+beforeEach(() => {
+  forgetRefusedLogins();
+  mock.services = [
+    { name: "test-a", hostPattern: "httpbin.org", bundles: ["bundle-a"] },
+    { name: "test-a2", hostPattern: "httpbin.org", bundles: ["bundle-b"] },
+    { name: "test-b", hostPattern: "postman-echo.com", bundles: ["bundle-b"] },
+  ];
+  mock.sessions = [];
+  mock.calls = [];
+  mock.delays = {};
+  mock.failAll = null;
+  mock.now = Date.now;
+});
+
+function start(settings: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) {
+  const h = createHarness({ infisicalUrl: mock.url, ...settings });
+  h.workspaces.set("ws-a", { id: "ws-a", projectId: "prj-a", projectDisplayName: "Alpha" });
+  h.workspaces.set("ws-a2", { id: "ws-a2", projectId: "prj-a", projectDisplayName: "Alpha" });
+  h.workspaces.set("ws-b", { id: "ws-b", projectId: "prj-b", projectDisplayName: "Beta" });
+  const logs: string[] = [];
+  const stop = createPlugin(h.server, {
+    hostId: "testhost-1234",
+    daemonEnv: {},
+    log: (m) => logs.push(m),
+    pruneIntervalMs: 60_000,
+    dataDir: join(h.dir, "data"),
+    ...extra,
+  });
+  return { h, stop, logs };
+}
+
+function tokenOf(env: Record<string, string>): string {
+  return /x-agent-vault:([^@]+)@/.exec(env.AGENT_VAULT_PROXY)![1];
+}
+
+test("client: pagination, relogin on 401, errors carry Infisical's code but no secret", async () => {
+  mock.services = Array.from({ length: 230 }, (_, i) => ({ name: `svc-${String(i).padStart(3, "0")}`, hostPattern: `h${i}.example` }));
+  const client = new InfisicalClient({
+    baseUrl: mock.url,
+    projectId: PROJECT_ID,
+    readClientId: async () => CLIENT_ID,
+    readClientSecret: async () => CLIENT_SECRET,
+  });
+  const all = await client.listServices();
+  assert.equal(all.length, 230);
+  assert.equal(mock.loginCount > 0, true);
+  const logins = mock.loginCount;
+  mock.expireAccessTokens();
+  await client.listServices();
+  assert.equal(mock.loginCount, logins + 1);
+  const err = await client
+    .createSession({ services: ["nope"], ttl: "1h", label: "x", metadata: {} })
+    .catch((e) => e);
+  assert.ok(err instanceof InfisicalError);
+  assert.equal(err.code, "ServiceNotGranted");
+  const bad = new InfisicalClient({
+    baseUrl: mock.url,
+    projectId: PROJECT_ID,
+    readClientId: async () => CLIENT_ID,
+    readClientSecret: async () => "wrong-" + CLIENT_SECRET,
+  });
+  const loginErr = await bad.listServices().catch((e) => e);
+  assert.match(loginErr.message, /Invalid credentials/);
+  assert.ok(!loginErr.message.includes(CLIENT_SECRET));
+});
+
+test("client: unreachable Infisical gives a readable error", async () => {
+  const client = new InfisicalClient({
+    baseUrl: "http://127.0.0.1:1",
+    projectId: PROJECT_ID,
+    readClientId: async () => CLIENT_ID,
+    readClientSecret: async () => CLIENT_SECRET,
+  });
+  const err = await client.listServices().catch((e) => e);
+  assert.match(err.message, /not reachable/);
+});
+
+test("agent open gets a session for exactly the project's services; reuse gives identical env", async () => {
+  const { h, stop } = start({ assignments: { "prj-a": ["test-a", "test-b"], "prj-b": [] } });
+  await settle();
+  const out = await h.runHook("agent.open.before", { request: openRequest({ env: { OTHER: "1" } }) });
+  assert.ok(out, "hook returned a request");
+  assert.equal(out.env.OTHER, "1");
+  assert.match(out.env.AGENT_VAULT_PROXY, /^http:\/\/x-agent-vault:agv_[^@]+@vault\.internal:17323$/);
+  assert.equal(out.env.AGENT_VAULT_CA_FILE, "/etc/agent-vault/ca.pem");
+  assert.equal(mock.sessions.length, 1);
+  const s = mock.sessions[0];
+  assert.deepEqual(s.services.sort(), ["test-a", "test-b"]);
+  assert.equal(s.metadata.app, "paseo");
+  assert.equal(s.metadata["paseo-host"], "testhost-1234");
+  assert.equal(s.metadata["paseo-project"], "prj-a");
+  assert.equal(s.metadata["paseo-project-name"], "Alpha");
+  assert.equal(s.label, "paseo Alpha");
+  assert.equal(tokenOf(out.env), s.token);
+
+  const again = await h.runHook("agent.open.before", { request: openRequest({ agentId: "agent-2", workspaceId: "ws-a2", env: { OTHER: "1" } }) });
+  assert.deepEqual(again.env, out.env, "same session, same variables");
+  const term = await h.runHook("terminal.create.before", { request: { workspaceId: "ws-a", cwd: "/", source: "client", name: null, command: null, args: [], input: null, env: {} } });
+  assert.equal(tokenOf(term.env), s.token);
+  const cmd = await h.runHook("command.run.before", { request: { workspaceId: "ws-a", cwd: "/", purpose: "setup", command: "true", env: { PASEO_BRANCH_NAME: "x" } } });
+  assert.equal(cmd.env.PASEO_BRANCH_NAME, "x");
+  assert.equal(mock.sessions.length, 1, "one session per project");
+
+  const none = await h.runHook("agent.open.before", { request: openRequest({ agentId: "agent-b", workspaceId: "ws-b" }) });
+  assert.equal(none, undefined, "empty assignment: nothing added");
+  await stop();
+});
+
+test("no workspace, history opens and untrusted workspaces get nothing", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  await settle();
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ workspaceId: null }) }), undefined);
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ purpose: "history" }) }), undefined);
+  assert.equal(await h.runHook("command.run.before", { request: { workspaceId: null, cwd: "/", purpose: "teardown", command: "x", env: {} } }), undefined);
+  h.workspaces.set("ws-fork", { id: "ws-fork", projectId: "prj-a", projectDisplayName: "Alpha" });
+  await h.runHook("workspace.create.after", { workspace: { id: "ws-fork", projectId: "prj-a", cwd: "/", name: null, archivedAt: null, untrusted: true, metadata: {} } });
+  assert.deepEqual(h.metadataWrites, [{ id: "ws-fork", patch: { "agent-vault.untrusted": true } }]);
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-fork" }) }), undefined);
+  assert.equal(mock.sessions.length, 0);
+  await stop();
+});
+
+test("untrusted marker survives a plugin restart through workspace metadata", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  await settle();
+  h.workspaces.set("ws-fork", { id: "ws-fork", projectId: "prj-a", projectDisplayName: "Alpha", metadata: { "agent-vault.untrusted": true } });
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-fork" }) }), undefined);
+  await stop();
+});
+
+test("dropped services are filtered and reported; conflicts are refused", async () => {
+  const { h, stop } = start({ assignments: { "prj-a": ["gone", "test-b"], "prj-b": ["test-a", "test-a2"] } });
+  await settle();
+  const out = await h.runHook("agent.open.before", { request: openRequest() });
+  assert.deepEqual(mock.sessions[0].services, ["test-b"]);
+  assert.ok(out.env.AGENT_VAULT_PROXY);
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.deepEqual(status.dropped, ["gone"]);
+  assert.deepEqual(status.usable, ["test-b"]);
+  assert.ok(status.session.expiresAt);
+
+  const conflicted = await h.runHook("agent.open.before", { request: openRequest({ agentId: "b1", workspaceId: "ws-b" }) });
+  assert.equal(conflicted, undefined, "start without services");
+  const sb = await h.rpc("agent-vault.status", { projectId: "prj-b" });
+  assert.equal(sb.conflicts.length, 1);
+  assert.match(sb.lastError.message, /both cover httpbin\.org:443/);
+  assert.equal(mock.sessions.length, 1);
+  await stop();
+});
+
+test("block mode refuses the launch with a clear message", async () => {
+  const { h, stop } = start({ onFailure: "block", defaultServices: ["test-b"] });
+  await settle();
+  mock.failAll = 503;
+  await assert.rejects(h.runHook("agent.open.before", { request: openRequest() }), /^Error: Agent Vault: Cannot read the service catalog/);
+  mock.failAll = null;
+  await stop();
+});
+
+test("slow Infisical: hook gives up after its budget, later starts reuse the late session", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] }, { hookBudgetMs: 300 });
+  await settle();
+  mock.delays = { "/api/v1/agent-vault/sessions": 600 };
+  const t0 = Date.now();
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  assert.ok(Date.now() - t0 < 550);
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.match(status.lastError.message, /did not answer/);
+  await settle(500);
+  mock.delays = {};
+  const out = await h.runHook("agent.open.before", { request: openRequest() });
+  assert.ok(out);
+  assert.equal(mock.sessions.length, 1, "the late session was kept and reused");
+  await stop();
+});
+
+test("concurrent starts in one project share one fetch", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  await settle();
+  mock.delays = { "/api/v1/agent-vault/sessions": 100 };
+  const results = await Promise.all(
+    Array.from({ length: 5 }, (_, i) => h.runHook("agent.open.before", { request: openRequest({ agentId: `a${i}` }) })),
+  );
+  assert.equal(mock.sessions.length, 1);
+  assert.ok(results.every((r) => r.env.AGENT_VAULT_PROXY === results[0].env.AGENT_VAULT_PROXY));
+  await stop();
+});
+
+test("renewal after half the lifetime; old session stays until it expires", async () => {
+  let now = Date.now();
+  mock.now = () => now;
+  const { h, stop } = start({ defaultServices: ["test-b"], sessionTtlHours: 24 }, { now: () => now });
+  await settle();
+  const first = await h.runHook("agent.open.before", { request: openRequest() });
+  now += 11 * 3_600_000;
+  const same = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
+  assert.deepEqual(same.env, first.env);
+  now += 2 * 3_600_000;
+  const stillOld = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a3" }) });
+  assert.deepEqual(stillOld.env, first.env, "the valid session serves while the renewal runs");
+  await settle(100);
+  const renewed = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a4" }) });
+  assert.notEqual(tokenOf(renewed.env), tokenOf(first.env));
+  assert.equal(mock.sessions.length, 2);
+  assert.equal(mock.sessions[0].revokedAt, null, "the older session is not revoked");
+  let status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.equal(status.restartNeeded, null);
+  now += 12 * 3_600_000; // the first session has expired by now
+  status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.deepEqual(status.restartNeeded && status.restartNeeded.agents, 3);
+  await stop();
+});
+
+test("changing the assignment revokes, flags restart, and the next start gets the new services", async () => {
+  const { h, stop } = start({ assignments: { "prj-a": ["test-a"], "prj-b": ["test-b"] } });
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "a1" }) });
+  await h.runHook("terminal.create.before", { request: { workspaceId: "ws-a", cwd: "/", source: "client", name: null, command: null, args: [], input: null, env: {} } });
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "b1", workspaceId: "ws-b" }) });
+  assert.equal(mock.activeSessions().length, 2);
+
+  h.setSettings({ assignments: { "prj-a": ["test-a", "test-b"], "prj-b": ["test-b"] } });
+  await settle(150);
+  const sa = mock.sessions.find((s) => s.metadata["paseo-project"] === "prj-a")!;
+  const sb = mock.sessions.find((s) => s.metadata["paseo-project"] === "prj-b")!;
+  assert.ok(sa.revokedAt, "project A's session revoked");
+  assert.equal(sb.revokedAt, null, "project B untouched");
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.deepEqual(status.restartNeeded, { agents: 1, terminals: 1, reason: "the assigned services changed" });
+
+  const restart = await h.rpc("agent-vault.restart", { projectId: "prj-a" });
+  assert.deepEqual(restart, { reloaded: 1, failed: 0 });
+  assert.deepEqual(h.reloaded, ["a1"]);
+  // Paseo reruns the open hook on reload:
+  const reopened = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a1", reason: "refresh" }) });
+  const latest = mock.sessions[mock.sessions.length - 1];
+  assert.deepEqual(latest.services.sort(), ["test-a", "test-b"]);
+  assert.equal(tokenOf(reopened.env), latest.token);
+  const after = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.equal(after.restartNeeded, null);
+  await stop();
+});
+
+test("default services apply to projects without an entry; changing defaults revokes them", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"], assignments: { "prj-b": ["test-b"] } });
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest() });
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "b", workspaceId: "ws-b" }) });
+  h.setSettings({ defaultServices: ["test-a"] });
+  await settle(150);
+  assert.ok(mock.sessions.find((s) => s.metadata["paseo-project"] === "prj-a")!.revokedAt);
+  assert.equal(mock.sessions.find((s) => s.metadata["paseo-project"] === "prj-b")!.revokedAt, null);
+  await stop();
+});
+
+test("revoke button, stop and leftover cleanup", async () => {
+  // A session left by an earlier, hard-killed run of this host, and one from another host.
+  const client = new InfisicalClient({ baseUrl: mock.url, projectId: PROJECT_ID, readClientId: async () => CLIENT_ID, readClientSecret: async () => CLIENT_SECRET });
+  await client.createSession({ services: ["test-b"], ttl: "24h", label: "old", metadata: { app: "paseo", "paseo-host": "testhost-1234" } });
+  await client.createSession({ services: ["test-b"], ttl: "24h", label: "other", metadata: { app: "paseo", "paseo-host": "otherhost" } });
+  const { h, stop, logs } = start({ defaultServices: ["test-b"] });
+  await settle(200);
+  assert.ok(mock.sessions[0].revokedAt, "own leftover revoked");
+  assert.equal(mock.sessions[1].revokedAt, null, "other host's session kept");
+  assert.ok(logs.some((l) => /left over/.test(l)));
+
+  await h.runHook("agent.open.before", { request: openRequest() });
+  const r = await h.rpc("agent-vault.revoke", { projectId: "prj-a" });
+  assert.deepEqual(r, { revoked: 1, failed: 0 });
+  assert.ok(mock.sessions[2].revokedAt);
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "x" }) });
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "y", workspaceId: "ws-b" }) });
+  assert.equal(mock.activeSessions().length, 3);
+  await stop();
+  assert.equal(mock.activeSessions().length, 1, "only the other host's session is left");
+  assert.equal(h.hookCount("agent.open.before"), 0);
+});
+
+test("changing the connection revokes everything with the old one", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest() });
+  h.setSettings({ projectId: "11111111-0000-4000-8000-000000000000" });
+  await settle(150);
+  assert.ok(mock.sessions[0].revokedAt);
+  await stop();
+});
+
+test("unconfigured plugin stays out of the way", async () => {
+  const { h, stop } = start({ projectId: "" , defaultServices: ["test-b"] });
+  await settle();
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  const cat = await h.rpc("agent-vault.catalog", {});
+  assert.ok(cat.configProblems.some((p: string) => /project ID/.test(p)));
+  await stop();
+});
+
+test("catalog rpc lists only http and mcp services", async () => {
+  mock.services.push({ name: "db", type: "postgres", hostPattern: "" }, { name: "tools", type: "mcp", hostPattern: "mcp.example" });
+  const { h, stop } = start();
+  await settle();
+  const cat = await h.rpc("agent-vault.catalog", { refresh: true });
+  assert.deepEqual(cat.services.map((s: { name: string }) => s.name), ["test-a", "test-a2", "test-b", "tools"]);
+  assert.equal(cat.error, null);
+  assert.deepEqual(cat.configProblems, []);
+  assert.equal(cat.hostId, "testhost-1234");
+  await stop();
+});
+
+test("no token in logs, status or settings", async () => {
+  const { h, stop, logs } = start({ defaultServices: ["test-b"] });
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest() });
+  mock.failAll = 500;
+  await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-b" }) });
+  mock.failAll = null;
+  const token = mock.sessions[0].token;
+  const status = JSON.stringify(await h.rpc("agent-vault.status", { projectId: "prj-a" }));
+  const catalog = JSON.stringify(await h.rpc("agent-vault.catalog", {}));
+  for (const text of [logs.join("\n"), status, catalog, JSON.stringify(h.settings())]) {
+    assert.ok(!text.includes(token), "token leaked");
+    assert.ok(!text.includes(CLIENT_SECRET), "client secret leaked");
+  }
+  await stop();
+});
+
+test("source never logs request or response objects whole", () => {
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/\.tsx?$/.test(name)) files.push(p);
+    }
+  };
+  for (const dir of ["server", "shared", "client"]) walk(join(import.meta.dirname, "..", dir));
+  for (const file of files) {
+    const text = readFileSync(file, "utf8");
+    assert.ok(!/console\.(log|error|warn|info)\([^)]*\b(request|response|session|body|env)\b/.test(text), file);
+  }
+});
+
+test("a hook right after start waits for the settings instead of skipping the session", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  const out = await h.runHook("agent.open.before", { request: openRequest({ reason: "refresh" }) });
+  assert.ok(out && out.env.AGENT_VAULT_PROXY, "env set on the first call");
+  await stop();
+});
+
+test("review: a session fetched while leftovers are listed is not revoked", async () => {
+  mock.delays = { "/api/v1/agent-vault/sessions": 150 };
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  // The list (GET) and the create (POST) share the delayed prefix; the hook runs during the list.
+  const out = await h.runHook("agent.open.before", { request: openRequest() });
+  await settle(400);
+  const ours = mock.sessions.find((s) => out.env.AGENT_VAULT_PROXY.includes(encodeURIComponent(s.token)))!;
+  assert.equal(ours.revokedAt, null);
+  await stop();
+});
+
+test("review: renewal does not hold up a launch while the current session is valid", async () => {
+  let now = Date.now();
+  mock.now = () => now;
+  const { h, stop } = start({ defaultServices: ["test-b"] }, { now: () => now, hookBudgetMs: 300 });
+  await settle();
+  const first = await h.runHook("agent.open.before", { request: openRequest() });
+  now += 13 * 3_600_000;
+  mock.delays = { "/api/v1/agent-vault/sessions": 1000 };
+  const t0 = Date.now();
+  const second = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
+  assert.ok(Date.now() - t0 < 250, "returned without waiting for the renewal");
+  assert.deepEqual(second.env, first.env);
+  await settle(1200);
+  mock.delays = {};
+  const third = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a3" }) });
+  assert.notEqual(third.env.AGENT_VAULT_PROXY, first.env.AGENT_VAULT_PROXY, "the renewed session is used next");
+  await stop();
+});
+
+test("review: a missing proxy URL does not block projects without services", async () => {
+  const { h, stop } = start({ proxyUrl: "", onFailure: "block", assignments: { "prj-b": ["test-b"] } });
+  await settle();
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  await assert.rejects(
+    h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-b" }) }),
+    /proxy URL/,
+  );
+  await stop();
+});
+
+test("review: a service granted again joins the next session", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b", "test-c"] });
+  await settle();
+  const first = await h.runHook("agent.open.before", { request: openRequest() });
+  assert.deepEqual(mock.sessions[0].services, ["test-b"]);
+  mock.services.push({ name: "test-c", hostPattern: "example.org" });
+  await h.rpc("agent-vault.catalog", { refresh: true });
+  const second = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
+  assert.deepEqual(second.env, first.env, "the current session serves this launch");
+  await settle(100);
+  const third = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a3" }) });
+  assert.notDeepEqual(third.env, first.env);
+  assert.deepEqual(mock.sessions[1].services.sort(), ["test-b", "test-c"]);
+  await stop();
+});
+
+test("review: project names are cleaned before they reach Infisical", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  h.workspaces.set("ws-emoji", { id: "ws-emoji", projectId: "prj-e", projectDisplayName: "👩‍💻\tTools " });
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-emoji" }) });
+  const s = mock.sessions[0];
+  assert.equal(s.metadata["paseo-project-name"], "👩 💻 Tools");
+  assert.equal(s.label, "paseo 👩 💻 Tools");
+  await stop();
+});
+
+test("review: Git goes through the proxy only for hosts in the session", async () => {
+  const { h, stop } = start({
+    gitUrls: ["https://httpbin.org/", "https://postman-echo.com/org/"],
+    assignments: { "prj-a": ["test-a"], "prj-b": ["test-b"] },
+  });
+  await settle();
+  const a = await h.runHook("agent.open.before", { request: openRequest() });
+  assert.equal(a.env.GIT_CONFIG_COUNT, "3");
+  assert.equal(a.env.GIT_CONFIG_KEY_0, "http.https://httpbin.org/.proxy");
+  const b = await h.runHook("agent.open.before", { request: openRequest({ agentId: "b", workspaceId: "ws-b" }) });
+  assert.equal(b.env.GIT_CONFIG_KEY_0, "http.https://postman-echo.com/org/.proxy");
+  await stop();
+});
+
+test("review: an untrusted workspace can be allowed from the panel", async () => {
+  const { h, stop } = start({ defaultServices: ["test-b"] });
+  await settle();
+  h.workspaces.set("ws-fork", { id: "ws-fork", projectId: "prj-a", projectDisplayName: "Alpha" });
+  await h.runHook("workspace.create.after", { workspace: { id: "ws-fork", projectId: "prj-a", cwd: "/", name: null, archivedAt: null, untrusted: true, metadata: {} } });
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-fork" }) }), undefined);
+  await h.rpc("agent-vault.trust", { workspaceId: "ws-fork" });
+  assert.equal(h.workspaces.get("ws-fork")!.metadata!["agent-vault.untrusted"], null);
+  const out = await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-fork" }) });
+  assert.ok(out.env.AGENT_VAULT_PROXY);
+  await stop();
+});
+
+test("review: revoke count covers only the project's own sessions", async () => {
+  const { h, stop } = start({ assignments: { "prj-a": ["test-b"], "prj-b": ["test-b"] } });
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest() });
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "b", workspaceId: "ws-b" }) });
+  mock.failAll = 500;
+  const failed = await h.rpc("agent-vault.revoke", { projectId: "prj-b" });
+  assert.deepEqual(failed, { revoked: 0, failed: 1 });
+  mock.failAll = null;
+  const ok = await h.rpc("agent-vault.revoke", { projectId: "prj-a" });
+  assert.deepEqual(ok, { revoked: 1, failed: 0 });
+  await stop();
+});
+
+test("bundles: a whole bundle gets its services and follows the bundle", async () => {
+  const { h, stop } = start({ assignments: { "prj-b": ["bundle:bundle-b"] } });
+  const open = async () => (await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-b" }) })).env;
+  await open();
+  assert.deepEqual(mock.activeSessions()[0].services.sort(), ["test-a2", "test-b"]);
+
+  // The bundle gains a service in Infisical: the next start after a catalog read gets it.
+  mock.services.push({ name: "test-c", hostPattern: "example.org", bundles: ["bundle-b"] });
+  await h.rpc("agent-vault.catalog", { refresh: true });
+  await open();
+  await settle(100);
+  const env = await open();
+  const token = tokenOf(env);
+  const session = mock.sessions.find((s) => s.token === token)!;
+  assert.deepEqual(session.services.sort(), ["test-a2", "test-b", "test-c"]);
+  await stop();
+});
+
+test("bundles: a bundle no longer granted is reported as dropped", async () => {
+  const { h, stop } = start({ assignments: { "prj-b": ["bundle:gone", "test-b"] } });
+  await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-b" }) });
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-b" });
+  assert.deepEqual(status.dropped, ["bundle:gone"]);
+  assert.deepEqual(status.usable, ["test-b"]);
+  assert.deepEqual(mock.activeSessions()[0].services, ["test-b"]);
+  await stop();
+});
+
+test("review: a service added to a whole bundle that clashes does not block the project", async () => {
+  const { h, stop } = start({ assignments: { "prj-b": ["bundle:bundle-a", "test-b"] } });
+  const open = async () => (await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-b" }) })).env;
+  await open();
+  mock.services.push({ name: "test-b2", hostPattern: "postman-echo.com", bundles: ["bundle-a"] });
+  await h.rpc("agent-vault.catalog", { refresh: true });
+  await open();
+  await settle(100);
+  const env = await open();
+  const session = mock.sessions.find((s) => s.token === tokenOf(env))!;
+  assert.deepEqual(session.services.sort(), ["test-a", "test-b"]);
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-b" });
+  assert.equal(status.lastError, null);
+  assert.match(status.conflicts.join(" "), /test-b2 \(bundle bundle-a\) is left out/);
+  await stop();
+});
+
+test("review: writing the same services as a whole bundle keeps the session", async () => {
+  const { h, stop } = start({ assignments: { "prj-b": ["test-a2", "test-b"] } });
+  const open = async () => (await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-b" }) })).env;
+  const first = await open();
+  await h.rpc("agent-vault.catalog", {});
+  h.setSettings({ assignments: { "prj-b": ["bundle:bundle-b"] } });
+  await settle(100);
+  assert.equal(mock.activeSessions().length, 1, "not revoked");
+  const second = await open();
+  assert.deepEqual(second, first, "same session, same variables");
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-b" });
+  assert.equal(status.restartNeeded, null);
+  await stop();
+});
