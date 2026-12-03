@@ -1,0 +1,44 @@
+# Contributing
+
+```bash
+npm install
+npm run typecheck
+npm test
+```
+
+Keep pull requests small, with a short, neutral description of what changed and why.
+
+## Fixing a bug: one-off or a class?
+
+Before fixing a bug, decide which of the two it is, and say so in the pull request.
+
+**A one-off mistake:** a wrong condition, a typo, a case missed in one place. Nothing about the approach invites
+it again. Fix it and add a test that fails without the fix.
+
+**An instance of a class:** the same kind of mistake can exist elsewhere in the code or will come back with
+the next change. Signs:
+
+- It is the second fix of the same kind.
+- The fix is a guard such as "did X change in the meantime?" or "check again after waiting".
+- The fix repeats a check that already exists somewhere else.
+- A reviewer could find a sibling of it by looking for the same pattern.
+
+For a class, do not only patch the instance:
+
+1. Look for the other instances and list them.
+2. Prefer a change of approach that makes the whole class impossible: one place that does the thing instead of
+   many, an immutable snapshot instead of state read twice, operations run one after another instead of
+   interleaved, failing closed instead of open.
+3. At least add a test that covers the class, not the instance: an invariant over many generated inputs or
+   event sequences rather than one example.
+4. If the change of approach is too big for now, fix the instance, and add the class to the table below with
+   the planned change.
+
+## Known classes
+
+| Class | How it is handled |
+|---|---|
+| State read at one point of an async flow and used at a later one (settings, connection, revocations changing during a launch) | Planned: one settings snapshot per launch, and changes of connection, credentials and revocations that never interleave with launches. Until then, guards in `server/sessions.ts` and `server/plugin.ts`. |
+| Assignment combinations that end in two services on one host | `expandEntries` leaves clashing bundle members out. Planned: invariant tests over generated catalogs and assignments. |
+| Secrets in messages (errors, logs, RPC answers) | Errors are built in one place (`toError` in `server/infisical.ts`), which removes secrets before shortening. Never log request or response objects whole. |
+| Unknown or unreadable state (settings not loaded, record not readable) | Fail closed where it decides about access: no session rather than one that may be wrong. |
