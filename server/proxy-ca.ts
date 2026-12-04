@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ProxyCaStatus } from "../shared/rpc";
 import { ensurePrivateDir, writeFileAtomic } from "./data-dir";
+import { SharedRead } from "./shared-read";
 import { timeoutSignal } from "./signal";
 
 /** The proxy's CA as `GET <proxy>/_agent-vault/ca` hands it out, checked and described. */
@@ -141,7 +142,8 @@ export class ProxyCaStore {
   private error: { proxyUrl: string; message: string } | null = null;
   /** When the last fetch from a URL failed; a failed URL is retried after RETRY_MS. */
   private failedAt = new Map<string, number>();
-  private inFlight = new Map<string, Promise<void>>();
+  /** Fetches per proxy URL: one at a time for each. */
+  private readonly fetches = new Map<string, SharedRead<void>>();
   private chain: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -184,7 +186,7 @@ export class ProxyCaStore {
   /** Whether a fetch is due: none stored yet (retried every few minutes), or the last is old. */
   due(proxyUrl: string): boolean {
     const url = normalize(proxyUrl);
-    if (this.inFlight.has(url)) return false;
+    if (this.fetches.get(url)?.busy) return false;
     const failed = this.failedAt.get(url);
     if (failed !== undefined && this.now() - failed <= RETRY_MS) return false;
     if (this.state?.proxyUrl === url && failed === undefined) {
@@ -193,32 +195,37 @@ export class ProxyCaStore {
     return true;
   }
 
-  /** Fetches and stores the CA. Callers asking for the same proxy at once share one fetch. */
-  refresh(proxyUrl: string, timeoutMs = 10_000): Promise<void> {
+  /**
+   * Fetches and stores the CA. Callers asking for the same proxy at once share one fetch; with
+   * `fresh`, the fetch begins after the call (one under way is not joined).
+   */
+  refresh(proxyUrl: string, options: { fresh?: boolean } = {}): Promise<void> {
     const url = normalize(proxyUrl);
-    let running = this.inFlight.get(url);
-    if (!running) {
-      running = this.fetchCa(url, timeoutSignal(timeoutMs))
-        .then((ca) => {
-          const current = this.currentProxy();
-          // The proxy changed while this fetch ran; its CA must not replace the current one.
-          if (current !== null && normalize(current) !== url) return;
-          return this.store(url, ca);
-        })
-        .catch((error: Error) => {
-          this.error = { proxyUrl: url, message: error.message };
-          this.failedAt.set(url, this.now());
-          throw error;
-        })
-        .finally(() => this.inFlight.delete(url));
-      this.inFlight.set(url, running);
+    let fetches = this.fetches.get(url);
+    if (!fetches) {
+      fetches = new SharedRead(() =>
+        this.fetchCa(url, timeoutSignal(10_000))
+          .then((ca) => {
+            const current = this.currentProxy();
+            // The store keeps one CA, for the proxy launches use now; a CA fetched from a proxy
+            // that was replaced meanwhile must not take its place.
+            if (current !== null && normalize(current) !== url) return;
+            return this.store(url, ca);
+          })
+          .catch((error: Error) => {
+            this.error = { proxyUrl: url, message: error.message };
+            this.failedAt.set(url, this.now());
+            throw error;
+          }),
+      );
+      this.fetches.set(url, fetches);
     }
-    return running;
+    return options.fresh ? fetches.latest() : fetches.any();
   }
 
   /** Waits for a fetch from this proxy that is under way, if any. */
   async settled(proxyUrl: string): Promise<void> {
-    await this.inFlight.get(normalize(proxyUrl))?.catch(() => undefined);
+    await this.fetches.get(normalize(proxyUrl))?.settled();
   }
 
   /** Keeps a CA fetched from `proxyUrl`, for example by the connection test. */

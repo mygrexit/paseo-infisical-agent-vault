@@ -40,7 +40,6 @@ import {
  *   has settled), but not by the time the operation reports that it is done.
  * - S2-latest: after a credential change during a settings change, the plugin goes back to the
  *   older settings.
- * - S3-asked: a catalog refresh can return a list read before it was asked for.
  */
 
 const params = {
@@ -170,9 +169,9 @@ async function property(which: Set<Invariant>, options: Partial<fc.Parameters<un
 }
 
 /** What the current code keeps; see the note at the top for what is left out and why. */
-const KEPT: Invariant[] = ["S1", "S1-known", "S1-handout", "S2", "S3", "S4", "S6"];
+const KEPT: Invariant[] = ["S1", "S1-known", "S1-handout", "S2", "S3", "S3-asked", "S4", "S6"];
 
-test("session model: S1 (as far as kept), S2, S3, S4 and S6 hold over random event sequences", async () => {
+test("session model: S1 (as far as kept), S2, S3 (also against the catalog as asked for), S4 and S6 hold over random event sequences", async () => {
   await property(new Set(KEPT));
 });
 
@@ -362,15 +361,10 @@ test(
 );
 
 test(
-  "example: a catalog refresh joins a read that began before it was asked for",
-  {
-    todo:
-      "S3 (against the catalog when the refresh was asked for): hold Infisical's answer to the catalog read; " +
-      "svc-mail joins bundle core and the panel refreshes; svc-api leaves bundle core and the panel refreshes " +
-      "again; let the answer through; launch in wsA1 (prj-a = [bundle:core]). The second refresh shares the " +
-      "first read, reports success, and the session holds svc-api. Class: state read at one point used later; " +
-      "not covered by PR 3 as planned: a refresh should start its own read.",
-  },
+  "example: a catalog refresh does not join a read that began before it was asked for",
+  // Hold Infisical's answer to the catalog read; svc-mail joins bundle core and the panel
+  // refreshes; svc-api leaves bundle core and the panel refreshes again; let the answer through;
+  // launch in wsA1 (prj-a = [bundle:core]). The second refresh reads again after the first.
   async () => {
     const found = await example(["S3", "S3-asked"], async (w, pacer) => {
       pacer.hold(CATALOG_ANSWER);

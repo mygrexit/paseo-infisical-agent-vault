@@ -511,7 +511,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     if (!current) throw new Error("The settings are not loaded yet");
     if (dismissChange) await proxyCa.dismissChange();
     if (refresh && !current.caFile && current.proxyUrl && !proxyUrlProblem(current.proxyUrl)) {
-      await proxyCa.refresh(current.proxyUrl).catch(() => undefined);
+      await proxyCa.refresh(current.proxyUrl, { fresh: true }).catch(() => undefined);
     }
     return proxyCa.status(current.caFile, current.proxyUrl);
   });
