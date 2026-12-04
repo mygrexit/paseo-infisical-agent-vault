@@ -725,6 +725,13 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     });
     const r = await untilAborted(stopping, limit.signal, "timeout").catch(() => null);
     limit.clear();
-    if (r && r.revoked > 0) log(`revoked ${r.revoked} session(s) on stop`);
+    if (!r) {
+      log(
+        "the stop ran out of time before every session was revoked; starts under way may still get a session, " +
+          "which the next start's check for leftovers revokes",
+      );
+    } else if (r.revoked > 0) {
+      log(`revoked ${r.revoked} session(s) on stop`);
+    }
   };
 }

@@ -930,3 +930,28 @@ test("review 3: a connection change does not log in at the old Infisical with th
     await other.stop();
   }
 });
+
+test("review 3: a stop that runs out of time says so", async () => {
+  const { h, stop, logs } = start(
+    { defaultServices: ["test-b"] },
+    {
+      // The stop has 200 ms here instead of 1.8 s.
+      timeLimit: (ms: number, purpose: string) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), purpose === "stop" ? 200 : ms);
+        return { signal: controller.signal, clear: () => clearTimeout(timer) };
+      },
+    },
+  );
+  await settle();
+  await h.rpc("agent-vault.catalog", { refresh: false });
+  mock.delays = { "/api/v1/agent-vault/sessions": 500 };
+  const launch = h.runHook("agent.open.before", { request: openRequest() });
+  await settle(50);
+  const t0 = Date.now();
+  await stop();
+  assert.ok(Date.now() - t0 < 400);
+  assert.ok(logs.some((l) => /stop ran out of time before every session was revoked/.test(l)));
+  await launch;
+  await settle(100);
+});
