@@ -136,7 +136,8 @@ secret can do the same from anywhere Infisical accepts the login. Keep that reac
 - **Revocation:** when a project's assignment changes (in the settings or the panel), from the panel's
   *Revoke*, when the plugin stops, and at start for sessions an earlier run of this host left behind (for example after the daemon was killed).
   A session that holds a service the assignment no longer reaches, such as one taken out of a whole bundle in
-  Infisical, is revoked at the next launch once the plugin has read the service list again. When credentials
+  Infisical, is revoked once the plugin has read the service list again. *Revoke*, a stop and a change of the
+  connection or the credentials wait for launches under way, so sessions those launches fetch are revoked too. When credentials
   are replaced or deleted while Infisical cannot be reached, the app says how many sessions stay valid.
 - **Running agents:** variables only apply at launch. After a change or expiry, running agents and terminals
   of the project lose access within about a minute. The panel then shows *Restart needed* with a button that

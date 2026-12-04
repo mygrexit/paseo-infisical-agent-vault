@@ -21,7 +21,14 @@
 - No session is fetched with the old Infisical connection while its sessions are revoked, and the old client no
   longer logs in again, so it cannot send newly stored credentials to the previous Infisical
 - A service taken out of a bundle is revoked from older sessions too, and from a session fetched meanwhile
-- A token goes to the proxy configured after the wait for its CA, not the one before
+- A start uses one set of settings for its session, proxy URL, CA and Git entries; a start under way when the
+  proxy changes finishes with the settings it began with, the next start gets the new ones
+- Revoke, stop and changes of the connection or credentials wait for starts under way, so sessions those starts
+  fetch are revoked too, and run one after another; starts wait for them within their 10 s
+- A credential change connects with the settings as saved, also during a connection change
+- A catalog or CA refresh from the panel reads anew instead of joining a read that began before
+- A session that holds a service taken out of a bundle is revoked once the service list is read, not only at
+  the project's next start
 - An unreadable `untrusted.json` blocks sessions until it can be read again; the panel shows workspaces blocked
   only through this file
 - A newer settings change made during the start is no longer replaced by the first read
