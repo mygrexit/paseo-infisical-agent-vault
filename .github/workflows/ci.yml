@@ -21,3 +21,51 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build with Paseo's own compiler
+        run: npm run build:check
+
+  # Timing-dependent tests repeated, and the random model test with a new seed each run.
+  # A failure prints the seed; FC_SEED=<seed> reproduces it.
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Repeat the proxy CA and plugin tests
+        run: |
+          for i in 1 2 3 4 5; do
+            node --import tsx --test test/proxy-ca.test.ts test/plugin.test.ts
+          done
+      - name: Model test with a random seed
+        run: |
+          seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          echo "FC_SEED=$seed"
+          FC_SEED=$seed FC_RUNS=400 node --import tsx --test test/session.model.test.ts test/assignment.properties.test.ts test/draft.test.ts
+
+  commits:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Commit messages describe the change only
+        run: node scripts/check-commit-messages.mjs --range "origin/${{ github.base_ref }}..${{ github.event.pull_request.head.sha }}"
