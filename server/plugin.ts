@@ -751,6 +751,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       return r;
     });
     const r = await untilAborted(stopping, limit.signal, "timeout").catch(() => null);
+    // Writes under way (the proxy CA, untrusted workspaces) end before the stop does, so the next
+    // start reads them.
+    await untilAborted(Promise.all([proxyCa.idle(), untrusted.idle()]), limit.signal, "timeout").catch(() => undefined);
     limit.clear();
     if (!r) {
       log(
