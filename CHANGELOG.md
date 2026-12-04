@@ -17,7 +17,8 @@
 - The Infisical URL takes plain http only for localhost; error messages never repeat secrets
 - Switching off one service of a bundle no longer turns a left-out service into a clashing one
 - Switching off one service of a bundle takes in the members that were left out only because of it
-- Edits typed while a save runs are kept, also when they go back to the saved value
+- Settings fields are locked while a save runs
+- A service list refresh that ends after a newer one no longer replaces its result
 - No session is fetched with the old Infisical connection while its sessions are revoked, and the old client no
   longer logs in again, so it cannot send newly stored credentials to the previous Infisical
 - A service taken out of a bundle is revoked from older sessions too, and from a session fetched meanwhile
