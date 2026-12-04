@@ -62,6 +62,16 @@ export interface PluginDeps {
   /** The plugin's own folder; defaults to `$PASEO_HOME/plugin-data/agent-vault`. */
   dataDir?: string;
   fetchCa?: (proxyUrl: string, signal?: AbortSignal) => Promise<FetchedCa>;
+  /** Makes the time limit of a start or a stop; replaceable for tests. Defaults to a timer. */
+  timeLimit?: (ms: number, purpose: "start" | "stop") => TimeLimit;
+  /** Runs `upkeep` every `ms` and returns what cancels it; replaceable for tests. */
+  every?: (ms: number, upkeep: () => void) => () => void;
+}
+
+/** A time limit as a signal, for work that should stop waiting once it has passed. */
+export interface TimeLimit {
+  signal: AbortSignal;
+  clear(): void;
 }
 
 /** A stable name for this daemon: machine name plus a short hash of its Paseo home. */
@@ -112,11 +122,16 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-/** A time limit as a signal, for work that should stop waiting once it has passed. */
-function budget(ms: number): { signal: AbortSignal; clear: () => void } {
+function budget(ms: number): TimeLimit {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
+function every(ms: number, upkeep: () => void): () => void {
+  const timer = setInterval(upkeep, ms);
+  timer.unref?.();
+  return () => clearInterval(timer);
 }
 
 /** `promise`, or a `VaultUnavailableError` with `message` once `signal` aborts. */
@@ -143,6 +158,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   const log = deps.log ?? ((m: string) => console.log(`[agent-vault] ${m}`));
   const daemonEnv = deps.daemonEnv ?? process.env;
   const hookBudget = deps.hookBudgetMs ?? HOOK_BUDGET_MS;
+  const timeLimit = deps.timeLimit ?? budget;
   /** The settings as applied and the Infisical connection made from them; replaced, never changed. */
   let connection: Connection | null = null;
   let stopped = false;
@@ -370,8 +386,8 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
 
   /**
    * The variables a launch in `workspaceId` gets, or null to leave it unchanged. Throws only when
-   * the host is set to refuse launches without a session. Everything after the first settings
-   * load, waiting for the host lock included, counts toward the hook budget.
+   * the host is set to refuse launches without a session. Everything counts toward one hook
+   * budget: waiting for the first settings load and for the host lock included.
    */
   async function grant(
     paseo: PaseoApi,
@@ -379,12 +395,14 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     incoming: Record<string, string>,
   ): Promise<Granted | null> {
     if (!workspaceId) return null;
-    await withTimeout(initialLoad, hookBudget, "settings not loaded").catch(() => undefined);
-    const entry = forLaunches();
-    if (!entry) return null;
-    const limit = budget(hookBudget);
+    const limit = timeLimit(hookBudget, "start");
     let projectId: string | null = null;
+    // Set once the settings are loaded; decides what a failure does.
+    let entry: Connection | null = null;
     try {
+      await untilAborted(initialLoad, limit.signal, "settings not loaded").catch(() => undefined);
+      entry = forLaunches();
+      if (!entry) return null;
       const work = (async () => {
         const lease = await lock.shared(limit.signal);
         // Past the budget the launch gives up; a fetch it started keeps a lease of its own.
@@ -434,7 +452,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       const message = (error as Error).message;
       if (projectId) manager.recordError(projectId, message);
       log(`no session for workspace ${workspaceId}: ${message}`);
-      if (entry.settings.onFailure === "block") throw new Error(`Agent Vault: ${message}`);
+      if (entry?.settings.onFailure === "block") throw new Error(`Agent Vault: ${message}`);
       return null;
     } finally {
       limit.clear();
@@ -676,30 +694,31 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     }),
   );
 
-  const pruneTimer = setInterval(() => {
+  const stopUpkeep = (deps.every ?? every)(deps.pruneIntervalMs ?? 30_000, () => {
     manager.prune();
     refreshCaIfDue(connection?.settings ?? null);
     void manager.flushRevokeQueue().catch(() => undefined);
     if (leftovers && now() - leftovers.lastTry >= LEFTOVER_RETRY_MS) checkLeftovers();
-  }, deps.pruneIntervalMs ?? 30_000);
-  pruneTimer.unref?.();
+  });
 
   return async () => {
     // From now on no launch decides on a session (see `forLaunches`); fetches under way end in
     // their project's turn, and changes waiting for the lock still see the connection they change.
     stopped = true;
-    clearInterval(pruneTimer);
+    stopUpkeep();
     unsubscribe();
     for (const remove of removers) remove();
     // Exclusively: sessions being fetched now are revoked too, and no launch waiting for the lock
     // gets a session afterwards. Paseo sends SIGTERM 2 s after asking the plugin to stop; revoke
     // what fits in that time. Should launches hold the lock longer, this still runs once they end.
+    const limit = timeLimit(STOP_BUDGET_MS, "stop");
     const stopping = lock.exclusive(async () => {
       connection = null;
       leftovers = null;
-      return manager.revokeAll("the plugin stopped", timeoutSignal(STOP_BUDGET_MS));
+      return manager.revokeAll("the plugin stopped", limit.signal);
     });
-    const r = await withTimeout(stopping, STOP_BUDGET_MS + 100, "timeout").catch(() => null);
+    const r = await untilAborted(stopping, limit.signal, "timeout").catch(() => null);
+    limit.clear();
     if (r && r.revoked > 0) log(`revoked ${r.revoked} session(s) on stop`);
   };
 }

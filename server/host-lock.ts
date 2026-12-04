@@ -82,8 +82,11 @@ export class HostLock {
 /** A shared hold on the host lock. */
 export class Lease {
   private held = true;
+  private readonly lock: HostLock;
 
-  constructor(private readonly lock: HostLock) {}
+  constructor(lock: HostLock) {
+    this.lock = lock;
+  }
 
   get active(): boolean {
     return this.held;

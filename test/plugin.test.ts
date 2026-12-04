@@ -771,3 +771,44 @@ test("review 2: a long echoed secret does not leak in part", async () => {
     return true;
   });
 });
+
+test("review 3: waiting for the first settings load counts toward the start's time limit", async () => {
+  const h = createHarness({ infisicalUrl: mock.url, defaultServices: ["test-b"] });
+  h.workspaces.set("ws-a", { id: "ws-a", projectId: "prj-a", projectDisplayName: "Alpha" });
+  // The first settings read and the workspace lookup take 300 ms each; the limit is 400 ms.
+  const register = h.server.registerSettings.bind(h.server);
+  (h.server as any).registerSettings = (definition: any) => {
+    const handle = register(definition);
+    let first = true;
+    return {
+      ...handle,
+      read: async () => {
+        if (first) {
+          first = false;
+          await settle(300);
+        }
+        return handle.read();
+      },
+    };
+  };
+  const ref = h.paseo.workspaces.ref;
+  (h.paseo.workspaces as any).ref = (id: string) => {
+    const r = ref(id);
+    return { ...r, refresh: async () => (await settle(300), r.refresh()) };
+  };
+  const logs: string[] = [];
+  const stop = createPlugin(h.server, {
+    hostId: "testhost-1234",
+    daemonEnv: {},
+    log: (m) => logs.push(m),
+    pruneIntervalMs: 60_000,
+    dataDir: join(h.dir, "data"),
+    hookBudgetMs: 400,
+  });
+  const t0 = Date.now();
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  assert.ok(Date.now() - t0 < 550, `took ${Date.now() - t0} ms`);
+  assert.ok(logs.some((l) => /did not answer within/.test(l)));
+  await settle(300);
+  await stop();
+});
