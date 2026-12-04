@@ -8,6 +8,7 @@
   separation is a security boundary
 - `npm run smoke` checks the plugin's assumptions against a real Infisical and proxy
 - Typecheck and tests run on every pull request
+- Releases are published to npm from GitHub Actions, with provenance
 - Untrusted workspaces stay blocked after a restart even when their metadata could not be written
 - A session token only goes to the proxy of the connection that issued it, also when settings change during a start
 - Sessions fetched while a project was revoked or the plugin stopped are revoked instead of kept
