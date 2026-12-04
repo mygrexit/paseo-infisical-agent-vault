@@ -2,8 +2,9 @@ import { timeoutSignal } from "./signal";
 import { describeConflict, findConflicts, hostKeys } from "../shared/hosts";
 import type { ProjectStatus } from "../shared/rpc";
 import { describeLeftOut, entryLabel, expandEntries, isBundleEntry, MAX_SESSION_SERVICES } from "../shared/assignment";
-import { assignedServices, type Settings } from "../shared/settings";
-import type { Catalog } from "./catalog";
+import { assignedServices } from "../shared/settings";
+import type { Connection, Vault } from "./connection";
+import { SerialQueue, type Lease } from "./host-lock";
 import { InfisicalError, LIST_LIMIT, type CreatedSession, type InfisicalClient } from "./infisical";
 
 export type VaultApi = Pick<InfisicalClient, "createSession" | "revokeSession" | "listOwnActiveSessions"> & {
@@ -11,10 +12,10 @@ export type VaultApi = Pick<InfisicalClient, "createSession" | "revokeSession" |
   retire?(): void;
 };
 
-export interface Backend {
-  settings: Settings;
-  api: VaultApi;
-  catalog: Catalog;
+/** A session for a launch, with the connection whose settings the launch uses along with it. */
+export interface Granted {
+  session: LiveSession;
+  connection: Connection;
 }
 
 /** A session this plugin holds. The token lives only here, in memory. */
@@ -38,7 +39,14 @@ export interface LiveSession {
 interface ProjectState {
   current: LiveSession | null;
   sessions: Map<string, LiveSession>;
-  inFlight: Promise<LiveSession> | null;
+  /**
+   * Decisions and fetches of this project, one at a time: a launch that needs a session, a
+   * renewal, and the revocations after an assignment or catalog change. Each reads the connection
+   * when its turn comes, so a change queues behind everything decided with what it replaces.
+   */
+  queue: SerialQueue;
+  /** A renewal is queued or running. */
+  renewing: boolean;
   lastError: { message: string; at: number } | null;
   dropped: string[];
   conflicts: string[];
@@ -79,28 +87,21 @@ export class SessionManager {
   private readonly projects = new Map<string, ProjectState>();
   /** Sessions whose revocation failed; retried on the next revocation, by the prune timer and at stop. */
   private readonly revokeQueue = new Map<string, LiveSession>();
-  private backend: Backend | null = null;
   /** Counts revocations of every session, as on stop or a connection change. */
   private epoch = 0;
   /**
    * Called when a session request failed in a way that leaves open whether Infisical created the
    * session (no answer, a server error), so the plugin can look for it later.
    */
-  onUncertainCreate: () => void = () => {};
+  onUncertainCreate: (api: VaultApi) => void = () => {};
 
   constructor(
     readonly hostId: string,
+    /** The connection in use now. */
+    private readonly connection: () => Connection | null,
     private readonly now: () => number = Date.now,
     private readonly log: (message: string) => void = () => {},
   ) {}
-
-  setBackend(backend: Backend | null): void {
-    this.backend = backend;
-  }
-
-  getBackend(): Backend | null {
-    return this.backend;
-  }
 
   /** IDs of every session this process created and has not finished revoking. */
   ownSessionIds(): Set<string> {
@@ -110,103 +111,171 @@ export class SessionManager {
   }
 
   /**
-   * The session a launch in `projectId` should get. Null when the project has no services.
-   * A valid session is returned at once; when it is past half its lifetime or no longer matches
-   * what the catalog allows, a replacement is fetched in the background for later launches.
+   * The session a launch in `projectId` should get, with the connection it goes with. Null when
+   * the project has no services. A valid session is returned at once; when it is past half its
+   * lifetime or the catalog would now give it more, a replacement is fetched in the background
+   * for later launches. Otherwise the launch waits for its project's turn and decides then.
    * Throws `VaultUnavailableError` when there is no valid session and none can be fetched.
+   *
+   * `lease` is the launch's shared hold on the host lock; work that may outlive the launch takes a
+   * lease of its own from it. When `signal` aborts before the launch's turn, it gives up.
    */
-  async acquire(projectId: string, projectName: string | null): Promise<LiveSession | null> {
-    const backend = this.backend;
-    if (!backend) throw new VaultUnavailableError("Agent Vault is not configured on this host");
+  async acquire(
+    projectId: string,
+    projectName: string | null,
+    lease: Lease,
+    signal?: AbortSignal,
+  ): Promise<Granted | null> {
     const state = this.state(projectId);
-    const requested = assignedServices(backend.settings, projectId);
+    const quick = this.decide(state, projectId, projectName, lease);
+    if (quick !== "wait") return quick;
+    const own = lease.fork();
+    try {
+      return await state.queue.run(async () => {
+        if (signal?.aborted) throw new VaultUnavailableError("The start ran out of time");
+        const turn = this.decide(state, projectId, projectName, own);
+        if (turn !== "wait") return turn;
+        const connection = this.usable();
+        const requested = assignedServices(connection.settings, projectId);
+        return { session: await this.mint(connection, state, projectId, projectName, requested), connection };
+      });
+    } finally {
+      own.release();
+    }
+  }
+
+  private usable(): Connection & { vault: Vault } {
+    const connection = this.connection();
+    if (!connection?.vault) throw new VaultUnavailableError("Agent Vault is not configured on this host");
+    return connection as Connection & { vault: Vault };
+  }
+
+  /**
+   * What a launch gets with the connection as it is now: the current session if it fits, null
+   * without services, or "wait" when a session must be fetched first. Synchronous, so the
+   * connection and the session it is checked against are read at one moment.
+   */
+  private decide(
+    state: ProjectState,
+    projectId: string,
+    projectName: string | null,
+    lease: Lease,
+  ): Granted | null | "wait" {
+    const connection = this.usable();
+    const requested = assignedServices(connection.settings, projectId);
     if (requested.length === 0) {
       state.dropped = [];
       state.conflicts = [];
       return null;
     }
-    // Sessions that hold a service their assignment no longer reaches, such as one taken out of a
-    // whole bundle, are revoked: the current one and older ones agents still run with.
-    const wider = this.retire(state, "a service was taken out of the assignment", (s) => this.holdsMore(s, backend));
-    if (wider.length > 0) void this.flushRevokeQueue(wider).catch(() => undefined);
     const current = state.current;
-    const usable =
-      current !== null &&
-      this.isLive(current) &&
-      current.api === backend.api &&
-      (sameList(current.requested, requested) || this.sameReach(current, requested, backend));
+    if (!current || !this.fits(current, connection, requested)) return "wait";
     // Another way of writing the same services, such as a whole bundle instead of its members.
-    if (usable && !sameList(current!.requested, requested)) current!.requested = requested;
-    if (usable && !this.needsRenewal(current!) && this.matchesCatalog(current!, backend)) return current;
-    const fetching = this.fetch(backend, state, projectId, projectName, requested);
-    if (usable && current) {
-      fetching.catch(() => undefined); // Recorded in lastError; the current session carries on.
-      return current;
+    if (!sameList(current.requested, requested)) current.requested = requested;
+    if (this.needsRenewal(current) || !this.matchesCatalog(current, connection.vault)) {
+      this.renew(state, projectId, projectName, lease);
     }
-    return fetching;
+    return { session: current, connection };
   }
 
-  /** One fetch per project at a time; later callers share it. */
-  private fetch(
-    backend: Backend,
-    state: ProjectState,
-    projectId: string,
-    projectName: string | null,
-    requested: string[],
-  ): Promise<LiveSession> {
-    if (!state.inFlight) {
-      state.inFlight = this.mint(backend, state, projectId, projectName, requested)
-        .then((session) => {
-          state.lastError = null;
-          return session;
-        })
-        .catch((error: unknown) => {
-          state.lastError = { message: (error as Error).message, at: this.now() };
-          throw error;
-        })
-        .finally(() => {
-          state.inFlight = null;
-        });
-    }
-    return state.inFlight;
+  /**
+   * The session can serve a launch with this connection: made by its client, live, holding
+   * nothing the assignment no longer reaches, and asked for with these entries or entries that
+   * reach exactly its services.
+   */
+  private fits(session: LiveSession, connection: Connection & { vault: Vault }, requested: string[]): boolean {
+    return (
+      session.api === connection.vault.api &&
+      this.isLive(session) &&
+      !this.holdsMore(session, connection.vault) &&
+      (sameList(session.requested, requested) || this.sameReach(session, requested, connection.vault))
+    );
+  }
+
+  /** Fetches a replacement in the background, in the project's turn; the current one carries on. */
+  private renew(state: ProjectState, projectId: string, projectName: string | null, lease: Lease): void {
+    if (state.renewing) return;
+    state.renewing = true;
+    const own = lease.fork();
+    state.queue
+      .run(async () => {
+        const connection = this.usable();
+        const requested = assignedServices(connection.settings, projectId);
+        const current = state.current;
+        if (requested.length === 0) return;
+        if (
+          current &&
+          this.fits(current, connection, requested) &&
+          !this.needsRenewal(current) &&
+          this.matchesCatalog(current, connection.vault)
+        ) {
+          return;
+        }
+        await this.mint(connection, state, projectId, projectName, requested);
+      })
+      .catch(() => undefined) // Recorded in lastError; the current session carries on.
+      .finally(() => {
+        state.renewing = false;
+        own.release();
+      });
   }
 
   /** True when `entries` reach exactly the session's services with the catalog as last read. */
-  private sameReach(session: LiveSession, entries: readonly string[], backend: Backend): boolean {
-    const snap = backend.catalog.snapshot();
+  private sameReach(session: LiveSession, entries: readonly string[], vault: Vault): boolean {
+    const snap = vault.catalog.snapshot();
     if (snap.fetchedAt === null) return false;
     return sameList(expandEntries(entries, snap.services).services, session.services);
   }
 
   /**
-   * False when the catalog, as last read, would give the session a different set of services: a
-   * service granted or withdrawn, or a whole bundle that gained or lost one.
+   * True when the catalog, as last read, no longer gives the session's entries one of its
+   * services: a service withdrawn, or one that left a whole bundle.
    */
-  private holdsMore(session: LiveSession, backend: Backend): boolean {
-    const snap = backend.catalog.snapshot();
+  private holdsMore(session: LiveSession, vault: Vault): boolean {
+    const snap = vault.catalog.snapshot();
     if (snap.fetchedAt === null) return false;
     const reached = new Set(expandEntries(session.requested, snap.services).services);
     return session.services.some((name) => !reached.has(name));
   }
 
-  private matchesCatalog(session: LiveSession, backend: Backend): boolean {
-    const snap = backend.catalog.snapshot();
+  /** False when the catalog, as last read, would give the session a different set of services. */
+  private matchesCatalog(session: LiveSession, vault: Vault): boolean {
+    const snap = vault.catalog.snapshot();
     if (snap.fetchedAt === null) return true;
     return sameList(expandEntries(session.requested, snap.services).services, session.services);
   }
 
+  /** Fetches a session with `connection`; runs in the project's turn. */
   private async mint(
-    backend: Backend,
+    connection: Connection & { vault: Vault },
     state: ProjectState,
     projectId: string,
     projectName: string | null,
     requested: string[],
   ): Promise<LiveSession> {
+    try {
+      const session = await this.create(connection, state, projectId, projectName, requested);
+      state.lastError = null;
+      return session;
+    } catch (error) {
+      state.lastError = { message: (error as Error).message, at: this.now() };
+      throw error;
+    }
+  }
+
+  private async create(
+    connection: Connection & { vault: Vault },
+    state: ProjectState,
+    projectId: string,
+    projectName: string | null,
+    requested: string[],
+  ): Promise<LiveSession> {
+    const { api, catalog: source } = connection.vault;
     const epoch = this.epoch;
     const projectEpoch = state.epoch;
     let catalog;
     try {
-      catalog = await backend.catalog.get(CATALOG_MAX_AGE_MS);
+      catalog = await source.get(CATALOG_MAX_AGE_MS);
     } catch (error) {
       throw new VaultUnavailableError(`Cannot read the service catalog: ${(error as Error).message}`);
     }
@@ -230,7 +299,7 @@ export class SessionManager {
         `None of the assigned services is granted any more: ${state.dropped.map(entryLabel).join(", ")}`,
       );
     }
-    const settings = backend.settings;
+    const settings = connection.settings;
     const name = settings.includeProjectName && projectName ? cleanText(projectName, METADATA_VALUE_MAX) : "";
     const metadata: Record<string, string> = {
       app: "paseo",
@@ -242,14 +311,14 @@ export class SessionManager {
     const started = this.now();
     let created: CreatedSession;
     try {
-      created = await backend.api.createSession(
+      created = await api.createSession(
         { services: chosen, ttl: `${settings.sessionTtlHours}h`, label, metadata },
         timeoutSignal(MINT_TIMEOUT_MS),
       );
     } catch (error) {
       // Infisical refused the request (4xx): no session exists. Otherwise one may.
       const status = error instanceof InfisicalError ? error.status : null;
-      if (status === null || status < 400 || status >= 500) this.onUncertainCreate();
+      if (status === null || status < 400 || status >= 500) this.onUncertainCreate(api);
       throw new VaultUnavailableError((error as Error).message);
     }
     const ttlMs = settings.sessionTtlHours * 3_600_000;
@@ -265,17 +334,17 @@ export class SessionManager {
       createdAt: started,
       expiresAt: Number.isFinite(serverExpiry) ? Math.min(serverExpiry, started + ttlMs) : started + ttlMs,
       revoked: false,
-      api: backend.api,
+      api,
     };
     // The connection or the assignment may have changed, the sessions been revoked, or a newer
     // catalog have taken a service out of what the assignment reaches, while the session was fetched.
-    const now = this.backend;
+    const now = this.connection();
     if (
-      now?.api !== backend.api ||
+      now?.vault?.api !== api ||
       !sameList(assignedServices(now.settings, projectId), requested) ||
       this.epoch !== epoch ||
       state.epoch !== projectEpoch ||
-      this.holdsMore(session, now)
+      this.holdsMore(session, now.vault)
     ) {
       session.revoked = true;
       this.revokeQueue.set(session.id, session);
@@ -314,37 +383,53 @@ export class SessionManager {
   }
 
   /**
-   * Revokes a project's sessions, or only those `which` selects. Running launches with them lose
-   * access within about a minute.
+   * Revokes a project's sessions. Running launches with them lose access within about a minute.
    */
-  async revokeProject(
-    projectId: string,
-    reason: string,
-    which: (session: LiveSession) => boolean = () => true,
-  ): Promise<{ revoked: number; failed: number }> {
+  async revokeProject(projectId: string, reason: string): Promise<{ revoked: number; failed: number }> {
     const state = this.projects.get(projectId);
     if (!state) return { revoked: 0, failed: 0 };
     state.epoch++;
-    const ids = this.retire(state, reason, which);
+    const ids = this.retire(state, reason, () => true);
     return this.flushRevokeQueue(ids);
   }
 
-  /** Revokes the sessions of every project whose assignment no longer matches `settings`. */
-  async revokeChanged(settings: Settings, reason: string): Promise<Array<{ projectId: string; revoked: number }>> {
-    const work: Array<Promise<{ projectId: string; revoked: number }>> = [];
-    for (const [projectId, state] of this.projects) {
-      const assigned = assignedServices(settings, projectId);
-      // A session that already has exactly what the new entries reach stays.
-      const ids = this.retire(
-        state,
-        reason,
-        (s) => !sameList(s.requested, assigned) && !(this.backend && this.sameReach(s, assigned, this.backend)),
-      );
-      if (ids.length > 0) {
-        work.push(this.flushRevokeQueue(ids).then((r) => ({ projectId, revoked: r.revoked })));
-      }
-    }
-    return Promise.all(work);
+  /**
+   * Revokes, in each project's turn, the sessions whose assignment no longer matches
+   * `connection`. A session that already has exactly what the new entries reach stays.
+   */
+  async revokeChanged(
+    connection: Connection,
+    reason: string,
+  ): Promise<Array<{ projectId: string; revoked: number }>> {
+    const vault = connection.vault;
+    return this.inEachTurn(reason, (projectId) => {
+      const assigned = assignedServices(connection.settings, projectId);
+      return (s) => !sameList(s.requested, assigned) && !(vault && this.sameReach(s, assigned, vault));
+    });
+  }
+
+  /**
+   * Revokes, in each project's turn, the sessions of `vault` that hold a service the catalog, as
+   * last read, no longer gives their entries, such as one taken out of a whole bundle.
+   */
+  revokeWider(vault: Vault): Promise<Array<{ projectId: string; revoked: number }>> {
+    return this.inEachTurn("a service was taken out of the assignment", () => (s) =>
+      s.api === vault.api && this.holdsMore(s, vault),
+    );
+  }
+
+  /** Takes sessions out of use in each project's turn, then revokes them outside it. */
+  private async inEachTurn(
+    reason: string,
+    select: (projectId: string) => (s: LiveSession) => boolean,
+  ): Promise<Array<{ projectId: string; revoked: number }>> {
+    const work = [...this.projects].map(async ([projectId, state]) => {
+      const ids = await state.queue.run(() => this.retire(state, reason, select(projectId)));
+      if (ids.length === 0) return null;
+      const r = await this.flushRevokeQueue(ids);
+      return { projectId, revoked: r.revoked };
+    });
+    return (await Promise.all(work)).filter((r): r is { projectId: string; revoked: number } => r !== null);
   }
 
   async revokeAll(reason: string, signal?: AbortSignal): Promise<{ revoked: number; failed: number }> {
@@ -403,14 +488,13 @@ export class SessionManager {
    * Revokes active sessions an earlier run of this host left behind (daemon killed, crash).
    * Sessions this process created, including ones fetched while the list was read, are kept.
    */
-  async revokeLeftovers(signal?: AbortSignal): Promise<{ revoked: number; failed: number }> {
-    const backend = this.backend;
-    if (!backend) return { revoked: 0, failed: 0 };
-    const found = await backend.api.listOwnActiveSessions({ app: "paseo", "paseo-host": this.hostId }, signal);
-    await Promise.allSettled([...this.projects.values()].map((s) => s.inFlight).filter(Boolean));
+  async revokeLeftovers(api: VaultApi, signal?: AbortSignal): Promise<{ revoked: number; failed: number }> {
+    const found = await api.listOwnActiveSessions({ app: "paseo", "paseo-host": this.hostId }, signal);
+    // Fetches under way when the list was read end in their project's turn.
+    await Promise.all([...this.projects.values()].map((s) => s.queue.idle()));
     const own = this.ownSessionIds();
     const stale = found.filter((s) => !own.has(s.id));
-    const results = await Promise.allSettled(stale.map((s) => backend.api.revokeSession(s.id, signal)));
+    const results = await Promise.allSettled(stale.map((s) => api.revokeSession(s.id, signal)));
     const failed = results.filter((r) => r.status === "rejected").length;
     if (failed > 0) this.log(`could not revoke ${failed} leftover session(s)`);
     // The list stops at its limit; more may be left, so the check counts as not done.
@@ -418,10 +502,10 @@ export class SessionManager {
     return { revoked: stale.length - failed, failed: failed + more };
   }
 
-  status(projectId: string, settings: Settings | null): Omit<ProjectStatus, "untrusted"> {
+  status(projectId: string, connection: Connection | null): Omit<ProjectStatus, "untrusted"> {
     const state = this.projects.get(projectId);
-    const assigned = settings ? assignedServices(settings, projectId) : [];
-    const catalog = this.backend?.catalog.snapshot();
+    const assigned = connection ? assignedServices(connection.settings, projectId) : [];
+    const catalog = connection?.vault?.catalog.snapshot();
     const known = catalog && catalog.fetchedAt !== null;
     const expanded = known ? expandEntries(assigned, catalog.services) : null;
     const dropped = expanded ? expanded.dropped : (state?.dropped ?? []);
@@ -512,7 +596,8 @@ export class SessionManager {
       state = {
         current: null,
         sessions: new Map(),
-        inFlight: null,
+        queue: new SerialQueue(),
+        renewing: false,
         lastError: null,
         dropped: [],
         conflicts: [],

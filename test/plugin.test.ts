@@ -554,7 +554,7 @@ test("hardening: an untrusted workspace stays blocked after a restart even when 
   await again();
 });
 
-test("hardening: a proxy change during a start gives the token to the new proxy", async () => {
+test("hardening: a proxy change during a start: that start keeps one snapshot, the next gets the new proxy", async () => {
   const { h, stop } = start({ defaultServices: ["test-b"] });
   await settle(200);
   mock.delays = { "/api/v1/agent-vault/sessions": 150 };
@@ -562,20 +562,26 @@ test("hardening: a proxy change during a start gives the token to the new proxy"
   await settle(30);
   h.setSettings({ proxyUrl: "http://other-proxy.internal:17323" });
   const out = await pending;
-  assert.match(out.env.AGENT_VAULT_PROXY, /@other-proxy\.internal:17323$/);
+  // Token and proxy come from the settings the session was fetched with.
+  assert.match(out.env.AGENT_VAULT_PROXY, /@vault\.internal:17323$/);
+  const next = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
+  assert.match(next.env.AGENT_VAULT_PROXY, /@other-proxy\.internal:17323$/);
+  assert.equal(tokenOf(next.env), tokenOf(out.env), "same session");
   await stop();
 });
 
-test("hardening: a session fetched while the project is revoked is not kept", async () => {
+test("hardening: a revoke waits for a session being fetched and revokes it too", async () => {
   const { h, stop } = start({ defaultServices: ["test-b"] });
   await settle(200);
   mock.delays = { "/api/v1/agent-vault/sessions": 150 };
   const pending = h.runHook("agent.open.before", { request: openRequest() });
   await settle(30);
-  await h.rpc("agent-vault.revoke", { projectId: "prj-a" });
-  assert.equal(await pending, undefined, "the start gets no session");
-  await settle(300);
-  assert.equal(mock.activeSessions().length, 0, "the late session was revoked");
+  const r = await h.rpc("agent-vault.revoke", { projectId: "prj-a" });
+  assert.deepEqual(r, { revoked: 1, failed: 0 });
+  assert.equal(mock.activeSessions().length, 0, "revoked by the time the revoke answers");
+  assert.ok(await pending, "the start that was under way finished first");
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.equal(status.restartNeeded?.agents, 1, "and its agent needs a restart");
   mock.delays = {};
   assert.ok(await h.runHook("agent.open.before", { request: openRequest({ agentId: "later" }) }));
   await stop();
@@ -635,19 +641,23 @@ test("hardening: a login error that repeats the request does not carry the secre
   });
 });
 
-test("review 2: no start gets a session with the old connection while its sessions are revoked", async () => {
+test("review 2: a start during a connection change waits and gets a session of the new connection", async () => {
   const { h, stop } = start({ defaultServices: ["test-b"] });
   await settle(200);
-  assert.ok(await h.runHook("agent.open.before", { request: openRequest() }));
+  const first = await h.runHook("agent.open.before", { request: openRequest() });
   // Revoking is slow, fetching a session quick.
   mock.delays = { "/api/v1/agent-vault/sessions/": 300, "/api/v1/agent-vault/sessions": 20 };
   // The same file under another path: a connection change.
   h.setSettings({ clientSecretFile: `${h.dir}/./client-secret` });
   await settle(30);
-  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ agentId: "during" }) }), undefined);
-  await settle(500);
+  const during = await h.runHook("agent.open.before", { request: openRequest({ agentId: "during" }) });
+  assert.notEqual(tokenOf(during.env), tokenOf(first.env));
+  const old = mock.sessions.find((s) => s.token === tokenOf(first.env))!;
+  const made = mock.sessions.find((s) => s.token === tokenOf(during.env))!;
+  assert.ok(old.revokedAt, "the old connection's session was revoked before the start went on");
+  assert.ok(Date.parse(made.createdAt) >= Date.parse(old.revokedAt!), "the new session came after");
   mock.delays = {};
-  assert.equal(mock.activeSessions().length, 0, "every session of the old connection is revoked");
+  assert.deepEqual(mock.activeSessions().map((s) => s.id), [made.id]);
   await stop();
 });
 

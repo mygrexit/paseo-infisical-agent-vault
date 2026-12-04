@@ -215,12 +215,18 @@ test("review: a hanging CA fetch does not cost a launch its session", async () =
   await stop();
 });
 
-test("review 2: a proxy change while a start waits for the CA does not give the token to the old proxy", async () => {
+test("review 2: a proxy change while a start waits for the CA: that start keeps one snapshot, the next gets the new proxy", async () => {
   mock.delays = { "/_agent-vault/ca": 300 };
   const { h, stop } = start();
   const pending = h.runHook("agent.open.before", { request: openRequest() });
   await settle(100);
-  h.setSettings({ proxyUrl: mock.url.replace("127.0.0.1", "localhost") });
-  assert.equal(await pending, undefined);
+  const other = mock.url.replace("127.0.0.1", "localhost");
+  h.setSettings({ proxyUrl: other });
+  const out = (await pending).env;
+  assert.ok(out.AGENT_VAULT_PROXY.endsWith(`@${new URL(mock.url).host}`), "the proxy of its own settings");
+  assert.equal(out.AGENT_VAULT_CA_FILE, undefined, "the old proxy's CA, fetched after the change, is not kept");
+  await settle(400);
+  const next = (await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) })).env;
+  assert.ok(next.AGENT_VAULT_PROXY.endsWith(`@${new URL(other).host}`));
   await stop();
 });
