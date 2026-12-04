@@ -220,10 +220,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
    * in the meantime stays.
    */
   function applyOrdinary(next: Settings): void {
-    const current = makeConnection(next, connection!.vault, connection!.key);
-    connection = current;
+    connection = makeConnection(next, connection!.vault, connection!.key);
     void manager
-      .revokeChanged(current, "the assigned services changed")
+      .revokeChanged("the assigned services changed")
       .then((list) => {
         for (const r of list) log(`assignment of project ${r.projectId} changed; revoked ${r.revoked} session(s)`);
       })
@@ -505,9 +504,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   ];
 
   server.handle(catalogRpc, async ({ refresh }) => {
-    const current = connection;
-    const problems = current ? connectionProblems(current.settings) : ["The settings are not loaded yet"];
-    const vault = current?.vault;
+    const vault = connection?.vault;
     if (vault) {
       try {
         await withTimeout(
@@ -519,7 +516,10 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
         // The snapshot carries the error.
       }
     }
-    const snap = vault?.catalog.snapshot();
+    // The connection as it is now: it may have changed during the read.
+    const current = connection;
+    const problems = current ? connectionProblems(current.settings) : ["The settings are not loaded yet"];
+    const snap = current?.vault?.catalog.snapshot();
     return {
       services: snap?.services ?? [],
       fetchedAt: snap?.fetchedAt ? new Date(snap.fetchedAt).toISOString() : null,
@@ -530,13 +530,12 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   });
 
   server.handle(statusRpc, async ({ projectId, workspaceId }) => {
-    const current = connection;
-    if (current?.vault) {
-      await withTimeout(current.vault.catalog.get(60_000), 5_000, "timeout").catch(() => undefined);
-    }
+    const vault = connection?.vault;
+    if (vault) await withTimeout(vault.catalog.get(60_000), 5_000, "timeout").catch(() => undefined);
     manager.prune();
-    // The plugin's own record counts too: it may hold a workspace whose metadata write failed.
-    return { ...manager.status(projectId, current), untrusted: !!workspaceId && untrusted.has(workspaceId) };
+    // The connection as it is now, and the plugin's own record of untrusted workspaces too: it may
+    // hold a workspace whose metadata write failed.
+    return { ...manager.status(projectId, connection), untrusted: !!workspaceId && untrusted.has(workspaceId) };
   });
 
   server.handle(revokeRpc, async ({ projectId }) => {
@@ -602,12 +601,14 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   });
 
   server.handle(proxyCaRpc, async ({ refresh, dismissChange }) => {
-    const current = connection?.settings;
-    if (!current) throw new Error("The settings are not loaded yet");
+    const asked = connection?.settings;
+    if (!asked) throw new Error("The settings are not loaded yet");
     if (dismissChange) await proxyCa.dismissChange();
-    if (refresh && !current.caFile && current.proxyUrl && !proxyUrlProblem(current.proxyUrl)) {
-      await proxyCa.refresh(current.proxyUrl, { fresh: true }).catch(() => undefined);
+    if (refresh && !asked.caFile && asked.proxyUrl && !proxyUrlProblem(asked.proxyUrl)) {
+      await proxyCa.refresh(asked.proxyUrl, { fresh: true }).catch(() => undefined);
     }
+    // The settings as they are now: they may have changed meanwhile.
+    const current = connection?.settings ?? asked;
     return proxyCa.status(current.caFile, current.proxyUrl);
   });
 

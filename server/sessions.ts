@@ -381,15 +381,16 @@ export class SessionManager {
   }
 
   /**
-   * Revokes, in each project's turn, the sessions whose assignment no longer matches
-   * `connection`. A session that already has exactly what the new entries reach stays.
+   * Revokes, in each project's turn, the sessions whose assignment no longer matches the
+   * connection as it is when that turn comes (a later change may have put back what they fit). A
+   * session that already has exactly what the entries reach stays.
    */
-  async revokeChanged(
-    connection: Connection,
-    reason: string,
-  ): Promise<Array<{ projectId: string; revoked: number }>> {
-    const vault = connection.vault;
+  async revokeChanged(reason: string): Promise<Array<{ projectId: string; revoked: number }>> {
     return this.inEachTurn(reason, (projectId) => {
+      const connection = this.connection();
+      // Stopping: the stop revokes everything.
+      if (!connection) return () => false;
+      const vault = connection.vault;
       const assigned = assignedServices(connection.settings, projectId);
       return (s) => !sameList(s.requested, assigned) && !(vault && this.sameReach(s, assigned, vault));
     });
@@ -405,7 +406,10 @@ export class SessionManager {
     );
   }
 
-  /** Takes sessions out of use in each project's turn, then revokes them outside it. */
+  /**
+   * Takes sessions out of use in each project's turn, then revokes them outside it. `select` is
+   * called when the turn comes, so it reads the state of then.
+   */
   private async inEachTurn(
     reason: string,
     select: (projectId: string) => (s: LiveSession) => boolean,

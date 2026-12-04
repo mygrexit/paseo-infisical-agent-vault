@@ -864,3 +864,28 @@ test("review 3: a session Infisical gives fewer services is reported, not fetche
   assert.ok(logs.some((l) => /left services out/.test(l)));
   await stop();
 });
+
+test("review 3: an assignment changed and changed back does not revoke the sessions that fit", async () => {
+  let now = Date.now();
+  mock.now = () => now;
+  const { h, stop } = start({ assignments: { "prj-a": ["test-b"] } }, { now: () => now });
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "a1" }) });
+  now += 13 * 3_600_000; // past half: the next start queues a renewal
+  mock.delays = { "/api/v1/agent-vault/sessions": 300 }; // the renewal keeps prj-a's turn busy
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
+  h.setSettings({ assignments: { "prj-a": ["test-a"] } });
+  await settle(30);
+  h.setSettings({ assignments: { "prj-a": ["test-b"] } });
+  await settle(30);
+  const late = await h.runHook("agent.open.before", { request: openRequest({ agentId: "late" }) });
+  await settle(500);
+  mock.delays = {};
+  await settle(200);
+  const session = mock.sessions.find((s) => s.token === decodeURIComponent(tokenOf(late.env)))!;
+  assert.equal(session.revokedAt, null, "the session of the start after the change back stays");
+  assert.ok(mock.sessions.every((s) => s.revokedAt === null), "no session was revoked");
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.equal(status.restartNeeded, null);
+  await stop();
+});
