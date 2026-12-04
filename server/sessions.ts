@@ -62,8 +62,11 @@ interface ProjectState {
    */
   changes: number;
   lastError: { message: string; at: number } | null;
-  dropped: string[];
-  conflicts: string[];
+  /**
+   * What the last fetch found dropped and in conflict, for the panel while the catalog of the
+   * connection in use is not known; only for the connection it was found with.
+   */
+  found: { api: VaultApi; dropped: string[]; conflicts: string[] } | null;
   agents: Map<string, string>;
   terminals: Map<string, number>;
   /** Why sessions of this project last ended early, shown with "restart needed". */
@@ -166,8 +169,7 @@ export class SessionManager {
   ): Granted | null | "wait" {
     const connection = this.usable();
     if (assignedServices(connection.settings, projectId).length === 0) {
-      state.dropped = [];
-      state.conflicts = [];
+      state.found = null;
       return null;
     }
     const current = state.current;
@@ -273,10 +275,14 @@ export class SessionManager {
     const byName = new Map(catalog.map((s) => [s.name, s]));
     const expanded = expandEntries(entries, catalog);
     const chosen = expanded.services;
-    state.dropped = expanded.dropped;
+    const dropped = expanded.dropped;
     // Only services chosen one by one can still clash; bundle members that would are left out.
     const conflicts = findConflicts(chosen.map((name) => byName.get(name)!));
-    state.conflicts = [...conflicts.map(describeConflict), ...expanded.leftOut.map(describeLeftOut)];
+    state.found = {
+      api,
+      dropped,
+      conflicts: [...conflicts.map(describeConflict), ...expanded.leftOut.map(describeLeftOut)],
+    };
     if (conflicts.length > 0) {
       throw new VaultUnavailableError(`Conflicting services: ${conflicts.map(describeConflict).join(" ")}`);
     }
@@ -287,7 +293,7 @@ export class SessionManager {
     }
     if (chosen.length === 0) {
       throw new VaultUnavailableError(
-        `None of the assigned services is granted any more: ${state.dropped.map(entryLabel).join(", ")}`,
+        `None of the assigned services is granted any more: ${dropped.map(entryLabel).join(", ")}`,
       );
     }
     const settings = connection.settings;
@@ -523,7 +529,9 @@ export class SessionManager {
     const catalog = connection?.vault?.catalog.snapshot();
     const known = catalog && catalog.fetchedAt !== null;
     const expanded = known ? expandEntries(assigned, catalog.services) : null;
-    const dropped = expanded ? expanded.dropped : (state?.dropped ?? []);
+    // Found with another connection, it says nothing about this one.
+    const found = state?.found && state.found.api === connection?.vault?.api ? state.found : null;
+    const dropped = expanded ? expanded.dropped : (found?.dropped ?? []);
     const usable = expanded
       ? expanded.services
       : assigned.filter((n) => !isBundleEntry(n) && !dropped.includes(n));
@@ -533,7 +541,7 @@ export class SessionManager {
           ...findConflicts(usable.map((n) => byName.get(n)!).filter(Boolean)).map(describeConflict),
           ...expanded.leftOut.map(describeLeftOut),
         ]
-      : (state?.conflicts ?? []);
+      : (found?.conflicts ?? []);
     const current = state?.current && this.isLive(state.current) ? state.current : null;
     const live = state ? [...state.sessions.values()].filter((s) => this.isLive(s)) : [];
     return {
@@ -619,8 +627,7 @@ export class SessionManager {
         renewing: false,
         changes: 0,
         lastError: null,
-        dropped: [],
-        conflicts: [],
+        found: null,
         agents: new Map(),
         terminals: new Map(),
         endReason: null,

@@ -1172,3 +1172,21 @@ test("final review: an older session agents still use is checked against the ass
   assert.notEqual(bySecret(older)?.revokedAt, null, "the older session is revoked too");
   await stop();
 });
+
+test("final review: what one connection found dropped is not shown for the next one", async () => {
+  const other = await new MockInfisical().start();
+  try {
+    other.failAll = 503; // its service list cannot be read
+    const { h, stop } = start({ assignments: { "prj-a": ["test-b", "gone"] } });
+    await settle();
+    await h.runHook("agent.open.before", { request: openRequest() });
+    h.setSettings({ infisicalUrl: other.url });
+    await settle(200);
+    const status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+    assert.deepEqual(status.dropped, [], "the other Infisical may well grant it");
+    assert.deepEqual(status.usable, ["gone", "test-b"]);
+    await stop();
+  } finally {
+    await other.stop();
+  }
+});
