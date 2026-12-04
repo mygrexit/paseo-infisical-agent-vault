@@ -16,6 +16,21 @@ import {
 import { catalogRpc, type CatalogResult } from "../shared/rpc";
 import { bundleGroups, entryLabel } from "../shared/assignment";
 import { gitUrlProblem, infisicalUrlProblem, proxyUrlProblem, type Settings } from "../shared/settings";
+import {
+  afterDiscard,
+  afterSave,
+  applyDraft,
+  changedFields,
+  keptOf,
+  parseGitUrls,
+  restoreDraft,
+  toDraft,
+  withEdit,
+  type Draft,
+  type DraftState,
+  type Field,
+  type KeptDraft,
+} from "./draft";
 import { connectionTestRows, useConnectionTest } from "./connection-test";
 import { CredentialsCard, useCredentialStatus } from "./credentials";
 import { CATALOG_KEY } from "./keys";
@@ -26,25 +41,7 @@ import { AttentionCard, count, StatusPill, type Tone } from "./visuals";
 
 const GUIDE = "https://github.com/mygrexit/paseo-infisical-agent-vault#set-up";
 
-type Draft = Pick<
-  Settings,
-  "infisicalUrl" | "projectId" | "clientIdFile" | "clientSecretFile" | "proxyUrl" | "caFile"
-> & { gitUrls: string; sessionTtlHours: string };
-
-function toDraft(v: Settings): Draft {
-  return {
-    infisicalUrl: v.infisicalUrl,
-    projectId: v.projectId,
-    clientIdFile: v.clientIdFile,
-    clientSecretFile: v.clientSecretFile,
-    proxyUrl: v.proxyUrl,
-    caFile: v.caFile,
-    gitUrls: v.gitUrls.join(", "),
-    sessionTtlHours: String(v.sessionTtlHours),
-  };
-}
-
-const FIELD_LABELS: Record<keyof Draft, string> = {
+const FIELD_LABELS: Record<Field, string> = {
   infisicalUrl: "Infisical URL",
   projectId: "project ID",
   proxyUrl: "proxy URL",
@@ -54,12 +51,11 @@ const FIELD_LABELS: Record<keyof Draft, string> = {
   clientSecretFile: "client secret file",
   caFile: "proxy CA file",
 };
-const ALL_FIELDS = Object.keys(FIELD_LABELS) as Array<keyof Draft>;
 
 /** Fields of the Infisical connection; saving one revokes every session of the host. */
-const CONNECTION_FIELDS: Array<keyof Draft> = ["infisicalUrl", "projectId", "clientIdFile", "clientSecretFile"];
+const CONNECTION_FIELDS: Field[] = ["infisicalUrl", "projectId", "clientIdFile", "clientSecretFile"];
 
-const SECTION_FIELDS: Record<"infisical" | "proxy" | "advanced", Array<keyof Draft>> = {
+const SECTION_FIELDS: Record<"infisical" | "proxy" | "advanced", Field[]> = {
   infisical: ["infisicalUrl", "projectId"],
   proxy: ["proxyUrl", "gitUrls", "sessionTtlHours"],
   advanced: ["clientIdFile", "clientSecretFile", "caFile"],
@@ -69,17 +65,6 @@ const PROJECTS_INFO =
   "Each project's agents, terminals and setup commands get a session for exactly its bundles. " +
   "This only separates projects whose agents cannot read each other, such as separate containers or users; " +
   "otherwise every agent can read the others' environment, these settings and the credential files.";
-
-function parseGitUrls(text: string): string[] {
-  return [
-    ...new Set(
-      text
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  ];
-}
 
 function draftProblems(d: Draft): Record<string, string | null> {
   const ttl = Number(d.sessionTtlHours);
@@ -97,23 +82,20 @@ function draftProblems(d: Draft): Record<string, string | null> {
   };
 }
 
-/**
- * Unsaved edits per host, kept while the plugin is loaded: only the edited fields and the saved
- * values they started from, so fields nobody edited show what is saved when the page opens again.
- */
-const keptDrafts = new Map<string, { edits: Partial<Draft>; base: Partial<Draft> }>();
+/** Unsaved edits per host, kept while the plugin is loaded, for when the page opens again. */
+const keptDrafts = new Map<string, KeptDraft>();
 
-function keepDraft(hostId: string, draft: Draft | null, base: Draft | null): void {
-  const edited = draft && base ? ALL_FIELDS.filter((k) => draft[k] !== base[k]) : [];
-  if (!draft || !base || edited.length === 0) {
-    keptDrafts.delete(hostId);
-    return;
-  }
-  keptDrafts.set(hostId, {
-    edits: Object.fromEntries(edited.map((k) => [k, draft[k]])),
-    base: Object.fromEntries(edited.map((k) => [k, base[k]])),
-  });
+function keepDraft(hostId: string, state: DraftState | null): void {
+  const kept = keptOf(state);
+  if (kept) keptDrafts.set(hostId, kept);
+  else keptDrafts.delete(hostId);
 }
+
+/**
+ * Saves under way per host. The inputs stay locked while one runs, also on a page opened again
+ * meanwhile, which takes up the kept draft only once the save has ended and updated it.
+ */
+const savesUnderWay = new Map<string, Promise<boolean>>();
 
 const EMPTY_PATHS = { clientIdFile: "", clientSecretFile: "" } as Settings;
 
@@ -178,14 +160,12 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
   const catalog = useQuery({ queryKey: CATALOG_KEY, queryFn: () => getCatalog({}) });
   const projectRefs = useProjects({ hosts: [host.id] }) as ReadonlyArray<{ id: string }>;
   const connectionTest = useConnectionTest();
-  const [draft, setDraft] = useState<Draft | null>(null);
-  // The saved values the draft started from: a save writes only the fields edited since, so it
-  // does not undo what the credentials form or another client saved in the meantime.
-  const [draftBase, setDraftBase] = useState<Draft | null>(null);
-  // The latest draft, for a save that finishes after the user typed on.
-  const draftRef = useRef<Draft | null>(null);
-  draftRef.current = draft;
-  const [saving, setSaving] = useState(false);
+  // The edits and the saved values they started from: a save writes only the fields edited since,
+  // so it does not undo what the credentials form or another client saved in the meantime.
+  const [edits, setEdits] = useState<DraftState | null>(null);
+  // While a save runs every control that writes the draft or the settings below is locked, so the
+  // draft cannot change before the save has ended.
+  const [saving, setSaving] = useState(() => savesUnderWay.has(host.id));
   const [refreshing, setRefreshing] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
   // Once connected, the setup sections fold away behind one row; they stay open while not ready.
@@ -193,48 +173,48 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
   // Inputs keep their own text; a new key resets them after save or discard.
   const [formKey, setFormKey] = useState(0);
 
+  // Opened again while a save of the page closed before runs: locked until it has ended.
+  useEffect(() => {
+    let live = true;
+    void savesUnderWay.get(host.id)?.then(() => {
+      if (live) setSaving(false);
+    });
+    return () => {
+      live = false;
+    };
+  }, [host.id]);
+
   const values = settings.status === "ready" ? (settings.values as Settings) : null;
   // Settings screens get no "leave anyway?" prompt from Paseo, so unsaved edits are kept when the
   // page closes and put back over the current saved values when it opens again.
   const restored = useRef(false);
   useEffect(() => {
-    if (restored.current || !values) return;
+    if (restored.current || !values || saving) return;
     restored.current = true;
     const kept = keptDrafts.get(host.id);
     if (!kept) return;
-    const now = toDraft(values);
-    setDraft({ ...now, ...kept.edits });
-    setDraftBase({ ...now, ...kept.base });
+    setEdits(restoreDraft(toDraft(values), kept));
     setShowSetup(true);
     setFormKey((k) => k + 1);
-  }, [values, host.id]);
+  }, [values, saving, host.id]);
   useEffect(() => {
-    if (restored.current) keepDraft(host.id, draft, draftBase);
-  }, [draft, draftBase, host.id]);
-  const caRows = useProxyCaRows(values?.proxyUrl ?? "", values?.caFile ?? "");
+    if (restored.current) keepDraft(host.id, edits);
+  }, [edits, host.id]);
+  const caRows = useProxyCaRows(values?.proxyUrl ?? "", values?.caFile ?? "", saving);
   const credentials = useCredentialStatus(values ?? EMPTY_PATHS);
-  const current = draft ?? (values ? toDraft(values) : null);
-  // Only fields that differ from what was saved count; typing the old value back is no change.
-  const changed = draft && draftBase ? ALL_FIELDS.filter((k) => draft[k] !== draftBase[k]) : [];
+  const current = edits?.draft ?? (values ? toDraft(values) : null);
+  const changed = changedFields(edits);
   const unsaved = changed.length > 0;
-  // A draft with nothing changed is dropped, so saved values from elsewhere show up again. Not while
-  // saving: typing the old value back then is a change against what is being saved.
-  useEffect(() => {
-    if (draft && !unsaved && !saving) {
-      setDraft(null);
-      setDraftBase(null);
-    }
-  }, [draft, unsaved, saving]);
   // The identity form writes the credential paths; show them in Advanced unless the user is editing.
   const credentialPaths = values ? `${values.clientIdFile}\n${values.clientSecretFile}` : "";
   useEffect(() => {
-    if (!draft) setFormKey((k) => k + 1);
+    if (!edits) setFormKey((k) => k + 1);
   }, [credentialPaths]);
+  // A draft with nothing changed is dropped, so saved values from elsewhere show up again.
   const edit = useCallback(
-    (key: keyof Draft) => (value: string) => {
+    (key: Field) => (value: string) => {
       setShowSetup(true);
-      setDraftBase((b) => b ?? toDraft(values!));
-      setDraft((d) => ({ ...(d ?? toDraft(values!)), [key]: value }));
+      setEdits((s) => withEdit(s, toDraft(values!), key, value));
     },
     [values],
   );
@@ -252,70 +232,45 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
 
   /** Saves the given edited fields, or all of them; other edits stay in the draft. */
   const save = useCallback(
-    async (only?: Array<keyof Draft>) => {
-      if (!draft) return;
-      const base = draftBase ?? draft;
-      const fields = (only ?? ALL_FIELDS).filter((k) => draft[k] !== base[k]);
+    async (only?: Field[]) => {
+      if (!edits) return;
+      const fields = changedFields(edits).filter((k) => !only || only.includes(k));
       if (fields.length === 0) return;
-      const problems = draftProblems(draft) as Partial<Record<keyof Draft, string | null>>;
+      const problems = draftProblems(edits.draft) as Partial<Record<Field, string | null>>;
       if (fields.some((k) => problems[k])) {
         toast.error("Fix the marked fields first");
         return;
       }
       setSaving(true);
-      const edited = (key: keyof Draft) => fields.includes(key);
-      const ok = await update((v) => ({
-        ...v,
-        ...(edited("infisicalUrl") ? { infisicalUrl: draft.infisicalUrl.trim().replace(/\/+$/, "") } : {}),
-        ...(edited("projectId") ? { projectId: draft.projectId.trim() } : {}),
-        ...(edited("clientIdFile") ? { clientIdFile: draft.clientIdFile.trim() } : {}),
-        ...(edited("clientSecretFile") ? { clientSecretFile: draft.clientSecretFile.trim() } : {}),
-        ...(edited("proxyUrl") ? { proxyUrl: draft.proxyUrl.trim().replace(/\/+$/, "") } : {}),
-        ...(edited("caFile") ? { caFile: draft.caFile.trim() } : {}),
-        ...(edited("gitUrls") ? { gitUrls: parseGitUrls(draft.gitUrls) } : {}),
-        ...(edited("sessionTtlHours") ? { sessionTtlHours: Number(draft.sessionTtlHours) } : {}),
-      }));
+      const next = afterSave(edits, fields);
+      const saved = (async () => {
+        const ok = await update((v) => applyDraft(v, edits.draft, fields)).catch(() => false);
+        // The page may be closed by now; the kept draft must not bring saved edits back.
+        if (ok) keepDraft(host.id, next);
+        savesUnderWay.delete(host.id);
+        return ok;
+      })();
+      savesUnderWay.set(host.id, saved);
+      const ok = await saved;
       setSaving(false);
       if (ok) {
-        // Typing may have gone on while the save ran: compare the latest draft with what was saved.
-        const latest = draftRef.current ?? draft;
-        const newBase = { ...base, ...Object.fromEntries(fields.map((k) => [k, draft[k]])) };
-        const rest = ALL_FIELDS.filter((k) => latest[k] !== newBase[k]);
-        // The page may be closed by now; the kept draft must not bring saved edits back.
-        keepDraft(host.id, rest.length === 0 ? null : latest, newBase);
-        if (rest.length === 0) {
-          setDraft(null);
-          setDraftBase(null);
-          setFormKey((k) => k + 1);
-        } else {
-          // The saved fields now match; the rest stays unsaved.
-          setDraftBase(newBase);
-        }
+        setEdits(next);
+        if (!next) setFormKey((k) => k + 1);
         toast.show("Saved", { variant: "success" });
         setTimeout(() => void refreshCatalog(), 500);
       } else toast.error("Could not save the settings");
     },
-    [draft, draftBase, update, toast, refreshCatalog, host.id],
+    [edits, update, toast, refreshCatalog, host.id],
   );
 
   /** Drops the edits to the given fields; the inputs show the saved values again. */
   const discard = useCallback(
-    (only: Array<keyof Draft>) => {
-      if (!draft || !draftBase || !values) return;
-      const rest = ALL_FIELDS.filter((k) => !only.includes(k) && draft[k] !== draftBase[k]);
-      if (rest.length === 0) {
-        // Nothing else is edited: drop the draft, so the inputs show what is saved now.
-        setDraft(null);
-        setDraftBase(null);
-      } else {
-        // The discarded fields go back to what is saved now, which may be newer than the draft's start.
-        const saved = Object.fromEntries(only.map((k) => [k, toDraft(values)[k]]));
-        setDraft({ ...draft, ...saved });
-        setDraftBase({ ...draftBase, ...saved });
-      }
+    (only: Field[]) => {
+      if (!edits || !values) return;
+      setEdits(afterDiscard(edits, toDraft(values), only));
       setFormKey((k) => k + 1);
     },
-    [draft, draftBase, values],
+    [edits, values],
   );
 
   const set = useCallback(
@@ -353,8 +308,8 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
   }
 
   const problems = draftProblems(current);
-  const labels = (fields: Array<keyof Draft>) => fields.map((k) => FIELD_LABELS[k]).join(", ");
-  const revokes = (fields: Array<keyof Draft>) => fields.some((k) => CONNECTION_FIELDS.includes(k));
+  const labels = (fields: Field[]) => fields.map((k) => FIELD_LABELS[k]).join(", ");
+  const revokes = (fields: Field[]) => fields.some((k) => CONNECTION_FIELDS.includes(k));
   const saveLabel = saving ? "Saving..." : "Save";
   /** Save and discard under a section with unsaved changes; they act on that section's fields only. */
   const sectionSave = (section: keyof typeof SECTION_FIELDS) => {
@@ -512,6 +467,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 initialValue={current.infisicalUrl}
                 placeholder="https://app.infisical.com"
                 onChangeText={edit("infisicalUrl")}
+                disabled={saving}
                 error={problems.infisicalUrl}
               />
               <SettingsInput
@@ -520,6 +476,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 initialValue={current.projectId}
                 placeholder="00000000-0000-0000-0000-000000000000"
                 onChangeText={edit("projectId")}
+                disabled={saving}
               />
             </SettingsCard>
             {sectionSave("infisical")}
@@ -557,6 +514,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 initialValue={current.proxyUrl}
                 placeholder="http://agent-vault.internal:17323"
                 onChangeText={edit("proxyUrl")}
+                disabled={saving}
                 error={problems.proxyUrl}
               />
               {caRows}
@@ -565,6 +523,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 hint="Separate several with commas, such as https://github.com/acme/, https://git.example.com/. Other addresses connect directly. Needs Git 2.31 or later."
                 initialValue={current.gitUrls}
                 onChangeText={edit("gitUrls")}
+                disabled={saving}
                 error={problems.gitUrls}
               />
               <SettingsInput
@@ -572,6 +531,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 hint="A session is reused until less than half of it is left"
                 initialValue={current.sessionTtlHours}
                 onChangeText={edit("sessionTtlHours")}
+                disabled={saving}
                 error={problems.sessionTtlHours}
               />
             </SettingsCard>
@@ -588,6 +548,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                   { label: "Refuse the start", value: "block" },
                 ]}
                 onValueChange={(onFailure) => set({ onFailure })}
+                disabled={saving}
                 hint="Starting without services is the safe default: no access, and the panel shows the error"
               />
               <SettingsSwitch
@@ -595,12 +556,14 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 hint="Adds HTTPS_PROXY, HTTP_PROXY and CA variables. If the proxy only lets service hosts through, agents can no longer reach their own model."
                 value={values.generalProxy}
                 onValueChange={(generalProxy) => set({ generalProxy })}
+                disabled={saving}
               />
               <SettingsSwitch
                 label="Project name in Infisical"
                 hint="Writes the Paseo project name into the session label and metadata, which stay in Infisical's logs"
                 value={values.includeProjectName}
                 onValueChange={(includeProjectName) => set({ includeProjectName })}
+                disabled={saving}
               />
             </SettingsCard>
           </SettingsSection>
@@ -620,6 +583,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 initialValue={current.clientIdFile}
                 placeholder="$CREDENTIALS_DIRECTORY/agent-vault-client-id"
                 onChangeText={edit("clientIdFile")}
+                disabled={saving}
               />
               <SettingsInput
                 label="Client secret file"
@@ -631,6 +595,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 initialValue={current.clientSecretFile}
                 placeholder="$CREDENTIALS_DIRECTORY/agent-vault-client-secret"
                 onChangeText={edit("clientSecretFile")}
+                disabled={saving}
               />
               <SettingsInput
                 label="Proxy CA file, as agents see it"
@@ -638,6 +603,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
                 initialValue={current.caFile}
                 placeholder="Fetched from the proxy"
                 onChangeText={edit("caFile")}
+                disabled={saving}
               />
               <SettingsRow
                 label="Host ID"
