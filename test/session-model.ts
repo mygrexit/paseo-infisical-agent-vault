@@ -389,8 +389,8 @@ export class World {
     };
     this.setSettings({
       ...this.connectionSettings(config.conn),
-      proxyUrl: PROXIES[mockOf(config.conn)][0],
-      caFile: CA_FILES[0],
+      proxyUrl: nth(PROXIES[mockOf(config.conn)], 0),
+      caFile: nth(CA_FILES, 0),
       clientIdFile: join(credentialDir, "client-id"),
       clientSecretFile: join(credentialDir, "client-secret"),
       onFailure: config.onFailure,
@@ -685,15 +685,16 @@ export class World {
       }
       case "proxy":
         this.setSettings({
-          proxyUrl: PROXIES[mockOf(this.conn)][e.pick],
-          caFile: CA_FILES[e.caFile],
+          // nth, not [i]: a missing value in a settings patch would reset the setting silently.
+          proxyUrl: nth(PROXIES[mockOf(this.conn)], e.pick),
+          caFile: nth(CA_FILES, e.caFile),
           gitUrls: e.git ? [GIT_URL] : [],
           generalProxy: e.general,
         });
         return;
       case "connection":
         this.conn = e.to;
-        this.setSettings({ ...this.connectionSettings(e.to), proxyUrl: PROXIES[mockOf(e.to)][e.pick] });
+        this.setSettings({ ...this.connectionSettings(e.to), proxyUrl: nth(PROXIES[mockOf(e.to)], e.pick) });
         return;
       case "credSave":
       case "credDelete": {
