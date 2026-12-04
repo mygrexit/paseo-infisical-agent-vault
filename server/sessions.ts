@@ -32,7 +32,10 @@ export interface LiveSession {
   /** `host:port` keys the session's services cover, sorted. */
   hostKeys: string[];
   createdAt: number;
+  /** When the plugin stops using it: Infisical's expiry or the lifetime from the request, the earlier. */
   expiresAt: number | null;
+  /** Until when Infisical may accept it: its own expiry, which can be later. Revoking needs a call until then. */
+  activeUntil: number | null;
   revoked: boolean;
   /** The connection that created the session; only it can revoke the session. */
   api: VaultApi;
@@ -335,6 +338,7 @@ export class SessionManager {
       hostKeys: [...new Set(services.flatMap((n) => hostKeys(byName.get(n)?.hostPattern)))].sort(),
       createdAt: started,
       expiresAt: Number.isFinite(serverExpiry) ? Math.min(serverExpiry, started + ttlMs) : started + ttlMs,
+      activeUntil: Number.isFinite(serverExpiry) ? Math.max(serverExpiry, started + ttlMs) : started + ttlMs,
       revoked: false,
       api,
     };
@@ -456,7 +460,7 @@ export class SessionManager {
     if (queued.length === 0) return { revoked: ids?.length ?? 0, failed: 0 };
     const results = await Promise.allSettled(
       queued.map(async (s) => {
-        if (s.expiresAt !== null && s.expiresAt <= this.now()) return;
+        if (s.activeUntil !== null && s.activeUntil <= this.now()) return;
         await s.api.revokeSession(s.id, signal ?? timeoutSignal(MINT_TIMEOUT_MS));
       }),
     );
@@ -566,16 +570,20 @@ export class SessionManager {
     }
   }
 
-  /** Drops expired sessions from memory; Infisical needs no call for them. */
+  /**
+   * Drops expired sessions from memory once Infisical no longer accepts them either, so they need
+   * no call any more.
+   */
   prune(): void {
     for (const state of this.projects.values()) {
       if (state.current && !this.isLive(state.current)) state.current = null;
       for (const [id, s] of state.sessions) {
         if (s.revoked || s.expiresAt === null || s.expiresAt > this.now()) continue;
         if (state.endReason === null) state.endReason = "the session expired";
-        // Keep the record while agents or terminals refer to it, for "restart needed".
+        // Keep the record while agents or terminals refer to it, for "restart needed", and while
+        // Infisical may still accept it, so a revocation still reaches it.
         const referenced = [...state.agents.values()].includes(id) || state.terminals.has(id);
-        if (!referenced) state.sessions.delete(id);
+        if (!referenced && s.activeUntil !== null && s.activeUntil <= this.now()) state.sessions.delete(id);
       }
     }
   }

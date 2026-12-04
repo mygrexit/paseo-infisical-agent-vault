@@ -1069,3 +1069,24 @@ test("review 3: a panel revoke does not hold up starts in other projects", async
   assert.equal(mock.activeSessions().length, 1, "only prj-b's session is left");
   await stop();
 });
+
+test("review 3: a session Infisical still accepts is revoked although the plugin no longer uses it", async () => {
+  let now = Date.now();
+  mock.now = () => now;
+  const { h, stop } = start({ defaultServices: ["test-b"], sessionTtlHours: 24 }, { now: () => now });
+  await settle();
+  await h.rpc("agent-vault.catalog", { refresh: false });
+  // Infisical takes its time: it creates the session an hour after the plugin asked (on the mock's
+  // clock), so its expiry is an hour later than the plugin's own count.
+  mock.delays = { "/api/v1/agent-vault/sessions": 100 };
+  const launch = h.runHook("agent.open.before", { request: openRequest() });
+  await settle(50);
+  now += 3_600_000;
+  assert.ok(await launch);
+  mock.delays = {};
+  now += 24 * 3_600_000 - 30 * 60_000; // past the plugin's count, before Infisical's expiry
+  await h.rpc("agent-vault.status", { projectId: "prj-a" }); // prunes
+  assert.equal(mock.activeSessions().length, 1);
+  await stop();
+  assert.equal(mock.activeSessions().length, 0, "revoked at stop");
+});
