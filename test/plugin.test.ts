@@ -889,3 +889,44 @@ test("review 3: an assignment changed and changed back does not revoke the sessi
   assert.equal(status.restartNeeded, null);
   await stop();
 });
+
+test("review 3: a connection change does not log in at the old Infisical with the credentials as they are now", async () => {
+  const other = await new MockInfisical().start();
+  try {
+    other.services = mock.services;
+    const loginsAtOld: string[] = [];
+    const { h, stop, logs } = start(
+      { defaultServices: ["test-b"] },
+      {
+        createApi: (s: any) =>
+          new InfisicalClient({
+            baseUrl: s.infisicalUrl,
+            projectId: s.projectId,
+            readClientId: async () => readFileSync(s.clientIdFile, "utf8").trim(),
+            readClientSecret: async () => readFileSync(s.clientSecretFile, "utf8").trim(),
+            fetch: (async (input: string, init: RequestInit) => {
+              if (input.startsWith(mock.url) && input.endsWith("/universal-auth/login")) {
+                loginsAtOld.push(JSON.parse(String(init.body)).clientId);
+              }
+              return fetch(input, init);
+            }) as typeof fetch,
+          }),
+      },
+    );
+    await settle();
+    await h.runHook("agent.open.before", { request: openRequest() });
+    assert.equal(loginsAtOld.length, 1);
+    mock.expireAccessTokens(); // the old client's access token is no longer accepted
+    // The identity for the other Infisical goes into the files, then the settings point there.
+    const NEW_ID = "99999999-8888-7777-6666-555555555555";
+    writeFileSync(h.settings().clientIdFile, NEW_ID + "\n");
+    writeFileSync(h.settings().clientSecretFile, "secret-for-the-other-infisical-xxxxxxxx\n");
+    h.setSettings({ infisicalUrl: other.url });
+    await settle(300);
+    assert.deepEqual(loginsAtOld.slice(1), [], "no login at the old Infisical");
+    assert.ok(logs.some((l) => /1 session\(s\) of the previous connection could not be revoked/.test(l)));
+    await stop();
+  } finally {
+    await other.stop();
+  }
+});

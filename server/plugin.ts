@@ -246,11 +246,15 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     if (stopped) return;
     const old = connection?.vault;
     if (old) {
+      // Retired first: the old client revokes with the access token it has and never logs in
+      // again, as the credential files may hold another identity by now, meant for another
+      // Infisical. Revocations that fail are retried with it later.
+      old.api.retire?.();
       const r = await manager.revokeAll("the Infisical connection changed");
       if (r.revoked > 0) log(`revoked ${r.revoked} session(s) after a connection change`);
-      // Revocations that failed are retried with the old client later; it never logs in again,
-      // as the credential files may hold another identity by then.
-      old.api.retire?.();
+      if (r.failed > 0) {
+        log(`${r.failed} session(s) of the previous connection could not be revoked; they stay valid until they expire unless a retry succeeds`);
+      }
     }
     const next = await savedOr(fallback);
     // Nothing new after a stop began; the stop revokes what is left.
