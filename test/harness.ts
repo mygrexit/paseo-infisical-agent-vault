@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,20 @@ import { settingsSchema, type Settings } from "../shared/settings";
 import { CLIENT_ID, CLIENT_SECRET, PROJECT_ID } from "./mock-infisical";
 
 type Handler = (payload: any, context: any) => Promise<any>;
+
+/** `items[i]` (counted from the end when negative); fails the test when there is no such item. */
+export function nth<T>(items: readonly T[], i: number): T {
+  const item = items.at(i);
+  assert.ok(item !== undefined, `expected an item at ${i}, there are ${items.length}`);
+  return item;
+}
+
+/** `record[key]`; fails the test when the key is missing. */
+export function must<T>(record: Readonly<Record<string, T>>, key: string): T {
+  const value = record[key];
+  assert.ok(value !== undefined, `no entry for ${key}`);
+  return value;
+}
 
 export interface FakeWorkspace {
   id: string;

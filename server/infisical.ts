@@ -7,6 +7,9 @@ import type { CatalogService } from "../shared/rpc";
  * or a request body.
  */
 
+/** The code of the error a retired client gives once it would have to log in again. */
+export const CONNECTION_REPLACED = "ConnectionReplaced";
+
 export class InfisicalError extends Error {
   constructor(
     message: string,
@@ -61,11 +64,14 @@ export function forgetRefusedLogins(): void {
 
 const PAGE = 100;
 const MAX_PAGES = 50;
+/** The most sessions or services one list call returns. */
+export const LIST_LIMIT = PAGE * MAX_PAGES;
 
 export class InfisicalClient {
   private accessToken: string | null = null;
   private accessTokenExpiresAt = 0;
   private loginInFlight: Promise<string> | null = null;
+  private retired = false;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly base: string;
@@ -80,6 +86,15 @@ export class InfisicalClient {
   forgetLogin(): void {
     this.accessToken = null;
     this.accessTokenExpiresAt = 0;
+  }
+
+  /**
+   * For a client whose connection was replaced: it keeps its access token for revocations but does
+   * not log in again, as the credential files may hold another identity by then, meant for another
+   * Infisical.
+   */
+  retire(): void {
+    this.retired = true;
   }
 
   /** Logs in (or reuses a valid access token) to check the credentials. */
@@ -182,6 +197,13 @@ export class InfisicalClient {
 
   private async login(signal?: AbortSignal): Promise<string> {
     if (this.accessToken && this.now() < this.accessTokenExpiresAt - 60_000) return this.accessToken;
+    if (this.retired) {
+      throw new InfisicalError(
+        "The Infisical connection was replaced; its access token is no longer valid",
+        null,
+        CONNECTION_REPLACED,
+      );
+    }
     if (!this.loginInFlight) {
       this.loginInFlight = (async () => {
         const [clientId, clientSecret] = await Promise.all([
@@ -199,7 +221,8 @@ export class InfisicalClient {
           signal,
         );
         if (!response.ok) {
-          const error = await toError(response, "Login to Infisical failed");
+          // A gateway may echo the request; the secret must not reach logs or the app.
+          const error = await toError(response, "Login to Infisical failed", [clientSecret, clientId]);
           // Refused credentials only; a rate limit (429) says nothing about them.
           if (response.status === 400 || response.status === 401 || response.status === 403) {
             for (const [k, v] of refusedLogins) if (this.now() - v.at >= LOGIN_RETRY_MS) refusedLogins.delete(k);
@@ -230,7 +253,9 @@ export class InfisicalClient {
         this.loginInFlight = null;
       });
     }
-    return this.loginInFlight;
+    // Every caller waits only as long as its own signal allows: a login that hangs (a credential
+    // file that does not answer) must not hold up the others for good.
+    return untilAborted(this.loginInFlight, signal);
   }
 
   private async request(
@@ -246,7 +271,7 @@ export class InfisicalClient {
         this.forgetLogin();
         continue;
       }
-      if (!response.ok) throw await toError(response, `Infisical refused ${describe(method, path)}`);
+      if (!response.ok) throw await toError(response, `Infisical refused ${describe(method, path)}`, [token]);
       return response.json().catch(() => ({}));
     }
     throw new InfisicalError("Infisical rejected the access token twice", 401, null);
@@ -282,12 +307,49 @@ export class InfisicalClient {
   }
 }
 
+/** `promise`, or a timeout error once `signal` aborts. */
+function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  const timedOut = () => new InfisicalError("Infisical did not answer in time", null, null);
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(timedOut());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => undefined);
+      reject(timedOut());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 function describe(method: string, path: string): string {
-  const clean = path.split("?")[0].replace(/\/sessions\/[^/]+\/revoke$/, "/sessions/…/revoke");
+  const clean = path.replace(/\?.*$/s, "").replace(/\/sessions\/[^/]+\/revoke$/, "/sessions/…/revoke");
   return `${method} ${clean}`;
 }
 
-async function toError(response: Response, fallback: string): Promise<InfisicalError> {
+/** `text` with every given value, also as escaped in JSON, replaced by `***`. */
+function redact(text: string, values: readonly string[]): string {
+  for (const value of values) {
+    if (!value) continue;
+    for (const form of new Set([value, JSON.stringify(value).slice(1, -1)])) text = text.split(form).join("***");
+  }
+  return text;
+}
+
+/** An error from Infisical's answer. `secrets` are taken out before the message is shortened. */
+async function toError(response: Response, fallback: string, secrets: readonly string[]): Promise<InfisicalError> {
   let code: string | null = null;
   let message = "";
   try {
@@ -303,8 +365,8 @@ async function toError(response: Response, fallback: string): Promise<InfisicalE
   } catch {
     // Not JSON; keep the fallback.
   }
-  const text = message ? `${fallback}: ${message.slice(0, 400)}` : `${fallback} (HTTP ${response.status})`;
-  return new InfisicalError(text, response.status, code);
+  const text = message ? `${fallback}: ${redact(message, secrets).slice(0, 400)}` : `${fallback} (HTTP ${response.status})`;
+  return new InfisicalError(text, response.status, code ? redact(code, secrets) : null);
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {

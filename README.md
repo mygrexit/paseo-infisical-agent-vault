@@ -16,6 +16,10 @@ Infisical dashboard and put them on the host. With it, you pick the access bundl
 every agent, terminal and setup command started in that project gets a fresh session for exactly those
 services.
 
+Per-project separation is a security boundary only when agents run isolated, in separate containers or as
+separate users. On a shared user it keeps projects tidy, nothing more; see
+[Separation](#separation-read-this-first).
+
 ## Set up
 
 You need Paseo 0.18.2 or later with plugins switched on (`"pluginsEnabled": true` in the daemon's
@@ -48,7 +52,10 @@ have moved since.
 5. **Connect Paseo.** In Paseo open *Settings*, pick the host, then *Plugins → Agent Vault*:
    - Under *Infisical*, enter the Infisical URL (`https://app.infisical.com`, `https://eu.infisical.com`, or your
      own instance) and the project ID. Under *Proxy*, enter the proxy URL. Click *Save*.
-   - Under *Machine identity*, paste the client ID and secret and click *Store*. The plugin then tests the connection: it
+   - Under *Machine identity*, paste the client ID and secret and click *Store*. Save the Infisical URL first:
+     the plugin logs in with the stored credentials right away, at the URL then saved, which the form shows. To
+     move the host to another Infisical, change the URL first, then store that instance's credentials. The
+     plugin then tests the connection: it
      checks the settings, the credentials, the login, the project, the granted services and the proxy, fetches
      a one-minute test session and revokes it right away. The first failing step is marked with what to do.
    - Once *Status* at the top says *Connected*, click *Edit* next to a project under *Projects* and switch on its
@@ -93,6 +100,25 @@ credential files, and the assignment is a convenience, not a boundary.
 The plugin is no sandbox. Paseo runs plugins unsandboxed as the daemon user. Anyone who can manage the Paseo
 daemon (everyone with its password) can change the assignment.
 
+## Harden the host identity
+
+The machine identity can open sessions for every service in the bundles granted to it. Whoever holds its client
+secret can do the same from anywhere Infisical accepts the login. Keep that reach small:
+
+- **Trusted IPs.** Open the identity, then *Authentication → Universal Auth* and edit it. Set *Client Secret
+  Trusted IPs* and *Access Token Trusted IPs* to the address the daemon host reaches Infisical from (a single IP
+  or a small range) instead of `0.0.0.0/0`. A copied secret then does not work from anywhere else.
+- **Least-privilege bundles.** Grant the host identity only the bundles its projects need, and prefer small
+  bundles of related services over one bundle with everything. Give each host its own identity, so revoking one
+  host does not touch the others. Keep read-only and writing services for the same API in separate bundles, so a
+  project that only reads does not get write access along with them.
+- **Short-lived, rotated secrets.** Give client secrets a TTL (such as 90 days) when you create them. To
+  rotate, create a new secret, click *Replace* under *Machine identity* in the plugin settings and store it,
+  wait for *Connected*, then revoke the old secret in Infisical. Replacing revokes the host's sessions, so
+  running agents need a restart.
+- **Lockout.** Keep Universal Auth's lockout after failed logins switched on; the plugin stops retrying refused
+  credentials for a minute so it does not trigger the lockout itself.
+
 ## What it does
 
 - **Catalog:** reads the services granted to the plugin's Infisical identity (kinds `http` and `mcp`), grouped
@@ -112,6 +138,12 @@ daemon (everyone with its password) can change the assignment.
   get exactly the same variables, so a plugin reload does not reopen agents for nothing.
 - **Revocation:** when a project's assignment changes (in the settings or the panel), from the panel's
   *Revoke*, when the plugin stops, and at start for sessions an earlier run of this host left behind (for example after the daemon was killed).
+  A session that holds a service the assignment no longer reaches, such as one taken out of a whole bundle in
+  Infisical, is revoked once the plugin has read the service list again. *Revoke* waits for the project's own
+  session requests under way and does not hold up launches of other projects; a stop and a change of the
+  connection or the credentials wait for every launch under way. Either way, sessions those launches fetch are
+  revoked too. When credentials are replaced or deleted while Infisical cannot be reached, the app says how many
+  sessions stay valid.
 - **Running agents:** variables only apply at launch. After a change or expiry, running agents and terminals
   of the project lose access within about a minute. The panel then shows *Restart needed* with a button that
   reopens the project's agents (this interrupts a running step). Reopen terminals yourself.
@@ -132,6 +164,7 @@ Paseo does not remove it when you uninstall the plugin.
   under *Machine identity*. They reach the daemon in a plugin call of their own, never in the settings document, and are
   never sent back; the app shows only when they were stored. Paseo does not log the content of plugin calls.
 - `proxy-ca.pem` and `proxy-ca.json`: the CA fetched from the proxy and its fingerprint.
+- `untrusted.json`: the workspaces marked as untrusted (see [What a launch gets](#what-a-launch-gets)).
 
 **Who can read the credentials.** The files belong to the daemon user. Every process of that user can read them,
 and that includes every agent Paseo starts as that user. So storing the credentials here only protects them from
@@ -164,7 +197,7 @@ from *Proxies → Certificate Authority* in Infisical, put it where the agents s
 
 | Setting | Meaning |
 |---|---|
-| Infisical URL | `https://app.infisical.com` (default), `https://eu.infisical.com`, or your own instance |
+| Infisical URL | `https://app.infisical.com` (default), `https://eu.infisical.com`, or your own instance. Plain `http://` only for `localhost`, since the login sends the client secret. |
 | Agent Vault project ID | *Settings → General → Project ID* in the Agent Vault project |
 | Access | Client ID and secret of the identity, stored as files (see above) |
 | Proxy URL | Scheme, host and port. Infisical documents `http://<host>:17323`; `https://` needs TLS in front of the proxy. Without TLS the token crosses the network in clear text, so use plain HTTP only in a private network. |
@@ -203,18 +236,30 @@ No session is added to:
 - agents opened without a workspace (Paseo's internal helpers),
 - history-only opens,
 - workspaces Paseo marks as untrusted (change requests from forks, Paseo 0.19 and later). The plugin remembers
-  the mark in the workspace's metadata, because Paseo reports it only when the workspace is created. After you
-  checked the code, *Allow sessions* in the panel lifts it.
+  the mark in the workspace's metadata and in its own `untrusted.json`, because Paseo reports it only when the
+  workspace is created. A fork workspace created while the plugin was not running is therefore not marked. After
+  you checked the code, *Allow sessions* in the panel lifts the mark. While `untrusted.json` exists but cannot be
+  read, no workspace gets a session. On Paseo 0.18.2 forks are not marked, so their workspaces get sessions like
+  any other.
 
 ## Sessions in Infisical
 
 Each session carries the label `paseo <project name>` and the metadata `app=paseo`, `paseo-host=<host id>`,
 `paseo-project=<Paseo project id>` and, unless switched off, `paseo-project-name`. Label and metadata stay in
 Infisical's logs. The host ID (machine name plus a hash of the Paseo home) lets several daemons share one
-identity: at start each one revokes only its own leftovers.
+identity: at start each one revokes only its own leftovers. If Infisical cannot be reached then, the plugin
+tries again every five minutes. A session request that gets no clear answer may still have created a session;
+the plugin looks for it a few minutes later, also after a change of the connection or the credentials: the
+previous connection then looks with the access token it has. If that token is no longer accepted, the log says
+that sessions of the previous connection may stay active until they expire. A revocation the previous
+connection can no longer make is left to the check of the connection in use, which finds the session when it
+uses the same Infisical, project and identity; the log says so once.
 
 Revocation reaches the proxy within its poll interval (60 seconds by default). Revoking at stop is best
-effort: Paseo terminates a stopping plugin after two seconds. That is why the plugin also cleans up at start.
+effort: Paseo terminates a stopping plugin after two seconds. At stop the plugin also looks for sessions a
+request without an answer may have left. When the stop runs out of that time (a launch under way holds it up)
+or cannot look, the log says so, and the next start's check revokes what is left. That is why the plugin also
+cleans up at start.
 
 Sessions and the Infisical access token live only in the plugin's memory; tokens and the client secret are never
 logged or shown, and the panel shows only "valid until". The connection test's session carries the label
@@ -224,9 +269,10 @@ logged or shown, and the panel shows only "valid until". The connection test's s
 
 - Only `http` and `mcp` services are listed.
 - Two services with an identical host pattern entry (`host:port`, port 443 when omitted) cannot share a
-  session. The settings and the panel do not let you switch on the second single service and say why. A service
-  that a whole bundle brings in is left out when it shares a host with a service already assigned, also when
-  it joins the bundle later; the bundle and the panel name it.
+  session. The settings and the panel do not let you switch on the second single service and say why, also when
+  another window assigned the first one meanwhile. A service that a whole bundle brings in is left out when it
+  shares a host with a service already assigned, also when it joins the bundle later; the bundle and the panel
+  name it.
 - A session holds at most 50 services, and an assignment at most 50 entries; a whole bundle counts as one.
 - Whole bundles are matched by name: after renaming a bundle in Infisical, switch it on again under its new name.
 - Assignments with whole bundles need this version or later. Switch bundles off before going back to an older
@@ -236,6 +282,14 @@ logged or shown, and the panel shows only "valid until". The connection test's s
   prompt with a new session; a running step is not interrupted.
 - The plugin sets `http.<address>.sslCAInfo` for Git, not `http.proxySSLCAInfo`. An `https://` proxy therefore
   needs a certificate the agent's system already trusts.
+- The host ID is the machine name plus a hash of the Paseo home's path. Two daemons on machines with the same
+  name and the same Paseo home path get the same ID, so each one's start revokes the other's sessions as
+  leftovers. Give such machines different names.
+- Paseo reports an untrusted workspace after creating it (`workspace.create.after`) and does not wait for
+  plugins. A launch that comes right with the creation can start before the mark is recorded and get a session.
+- The fetched proxy CA is kept in one file. After the proxy URL changes, agents started before keep that path,
+  which then holds the new proxy's CA; restart them. The connection test stores the CA it fetched from the
+  saved proxy URL, also before the plugin has applied that URL.
 
 ## Development
 
@@ -245,9 +299,26 @@ npm run typecheck
 npm test
 ```
 
-The tests run without network against a stand-in for the Infisical API (`test/mock-infisical.ts`).
+The tests run without network against a stand-in for the Infisical API (`test/mock-infisical.ts`). Before you
+fix a bug, read [CONTRIBUTING.md](CONTRIBUTING.md): it asks whether the bug is a one-off or part of a class.
 [docs/infisical-api.md](docs/infisical-api.md) lists the Infisical behavior the plugin relies on, as checked
 against Infisical Cloud.
+[docs/invariants.md](docs/invariants.md) lists the invariants the tests check and how to run the random tests
+with other seeds.
+
+`npm run smoke` checks that behavior against a real Infisical and proxy: login, service list, a session with
+one whole bundle, a request the proxy brokers and one it refuses, the host conflict between two services, and
+revocation. Use a test identity with test bundles; the script revokes every session it opens and never prints
+tokens or secrets.
+
+```bash
+SMOKE_INFISICAL_URL=https://eu.infisical.com \
+SMOKE_PROXY_URL=https://proxy.example.com:17324 \
+npm run smoke
+```
+
+It reads `client-id`, `client-secret` and `project-id` from `~/.config/paseo-agent-vault` (or
+`SMOKE_CREDENTIALS_DIR`). The other settings are listed at the top of [scripts/smoke.ts](scripts/smoke.ts).
 
 ## License
 

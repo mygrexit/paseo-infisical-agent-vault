@@ -46,12 +46,12 @@ export function findConflicts(
 ): HostConflict[] {
   const conflicts: HostConflict[] = [];
   const keyed = services.map((s) => ({ name: s.name, keys: new Set(hostKeys(s.hostPattern)) }));
-  for (let i = 0; i < keyed.length; i++) {
-    for (let j = i + 1; j < keyed.length; j++) {
-      const shared = [...keyed[i].keys].filter((k) => keyed[j].keys.has(k));
-      if (shared.length > 0) conflicts.push({ a: keyed[i].name, b: keyed[j].name, keys: shared });
+  keyed.forEach((a, i) => {
+    for (const b of keyed.slice(i + 1)) {
+      const shared = [...a.keys].filter((k) => b.keys.has(k));
+      if (shared.length > 0) conflicts.push({ a: a.name, b: b.name, keys: shared });
     }
-  }
+  });
   return conflicts;
 }
 

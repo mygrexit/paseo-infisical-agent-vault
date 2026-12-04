@@ -47,7 +47,11 @@ export class CredentialStore {
     }
   }
 
-  async save(clientId: string, clientSecret: string): Promise<StoredCredentials> {
+  /**
+   * The values as they would be stored, trimmed; throws when one looks wrong. Run before anything
+   * is changed, so a refused save changes nothing.
+   */
+  check(clientId: string, clientSecret: string): { id: string; secret: string } {
     const id = clientId.trim();
     const secret = clientSecret.trim();
     // Messages never repeat what was entered.
@@ -55,6 +59,11 @@ export class CredentialStore {
     if (!secret || secret.length > 1024 || !VALUE.test(secret)) {
       throw new Error("The client secret looks wrong: paste it without spaces or line breaks");
     }
+    return { id, secret };
+  }
+
+  async save(clientId: string, clientSecret: string): Promise<StoredCredentials> {
+    const { id, secret } = this.check(clientId, clientSecret);
     await ensurePrivateDir(join(this.dir, ".."));
     await ensurePrivateDir(this.dir);
     // Both files are written first and then moved into place right after one another, so a login

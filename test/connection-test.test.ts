@@ -7,7 +7,7 @@ import { createPlugin } from "../server/plugin";
 import { InfisicalClient, forgetRefusedLogins } from "../server/infisical";
 import { fetchProxyCa } from "../server/proxy-ca";
 import { CLIENT_SECRET, MockInfisical } from "./mock-infisical";
-import { createHarness, settle } from "./harness";
+import { createHarness, nth, settle } from "./harness";
 
 const CA_A = readFileSync(join(import.meta.dirname, "fixtures/ca-a.pem"), "utf8");
 
@@ -247,7 +247,7 @@ test("connection test: nothing secret in the result or the log", async () => {
   const { stop, test, logs } = start();
   await startedUp();
   const result = await test();
-  const token = mock.sessions[0].token;
+  const token = nth(mock.sessions, 0).token;
   const text = JSON.stringify(result) + logs.join("\n");
   assert.ok(!text.includes(token));
   assert.ok(!text.includes(CLIENT_SECRET));

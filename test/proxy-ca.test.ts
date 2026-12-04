@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { createPlugin } from "../server/plugin";
 import { forgetRefusedLogins } from "../server/infisical";
 import { MockInfisical } from "./mock-infisical";
-import { createHarness, openRequest, settle } from "./harness";
+import { createHarness, nth, openRequest, settle } from "./harness";
 
 const CA_A = readFileSync(join(import.meta.dirname, "fixtures/ca-a.pem"), "utf8");
 const CA_B = readFileSync(join(import.meta.dirname, "fixtures/ca-b.pem"), "utf8");
@@ -163,12 +163,42 @@ test("review: a CA from a proxy that is no longer configured is dropped", async 
   const a = store.refresh("http://a:1");
   current = "http://b:1";
   const b = store.refresh("http://b:1");
-  releases[1]();
+  nth(releases, 1)();
   await b;
-  releases[0]();
+  nth(releases, 0)();
   await a;
   assert.equal(store.pathFor("http://b:1"), join(dir, "proxy-ca.pem"));
   assert.equal(store.pathFor("http://a:1"), "");
+});
+
+test("final review: a CA whose write waits while the proxy changes is dropped", async () => {
+  // The proxy is still a when its CA arrives, but the write waits behind another one; the proxy
+  // changes to b meanwhile. Before the fix, the check ran when the CA arrived, and a's CA was
+  // stored after the change.
+  const dir = join(mkdtempSync(join(tmpdir(), "av-ca-")), "store");
+  let current = "http://a:1";
+  const ca = await fetchProxyCa(mock.url);
+  let arrived!: () => void;
+  const fetched = new Promise<void>((r) => (arrived = r));
+  const store = new ProxyCaStore(
+    dir,
+    async () => {
+      arrived();
+      return ca;
+    },
+    Date.now,
+    () => {},
+    () => current,
+  );
+  const earlier = store.store("http://z:1", ca); // keeps the write queue busy with file access
+  const a = store.refresh("http://a:1");
+  await fetched;
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  current = "http://b:1";
+  await earlier;
+  await a;
+  assert.equal(store.pathFor("http://a:1"), "", "not stored for a proxy no longer in use");
+  assert.equal(store.pathFor("http://z:1"), join(dir, "proxy-ca.pem"));
 });
 
 test("review: switching back to a proxy fetches its CA at once; a failure waits", async () => {
@@ -212,5 +242,21 @@ test("review: a hanging CA fetch does not cost a launch its session", async () =
   assert.ok(env.AGENT_VAULT_PROXY, "the launch still gets its session");
   assert.equal(env.AGENT_VAULT_CA_FILE, undefined);
   assert.ok(Date.now() - started < 3500);
+  await stop();
+});
+
+test("review 2: a proxy change while a start waits for the CA: that start keeps one snapshot, the next gets the new proxy", async () => {
+  mock.delays = { "/_agent-vault/ca": 300 };
+  const { h, stop } = start();
+  const pending = h.runHook("agent.open.before", { request: openRequest() });
+  await settle(100);
+  const other = mock.url.replace("127.0.0.1", "localhost");
+  h.setSettings({ proxyUrl: other });
+  const out = (await pending).env;
+  assert.ok(out.AGENT_VAULT_PROXY.endsWith(`@${new URL(mock.url).host}`), "the proxy of its own settings");
+  assert.equal(out.AGENT_VAULT_CA_FILE, undefined, "the old proxy's CA, fetched after the change, is not kept");
+  await settle(400);
+  const next = (await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) })).env;
+  assert.ok(next.AGENT_VAULT_PROXY.endsWith(`@${new URL(other).host}`));
   await stop();
 });

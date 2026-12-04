@@ -10,6 +10,7 @@ import {
   proxyUrlProblem,
   settingsSchema,
 } from "../shared/settings";
+import { nth } from "./harness";
 
 test("host keys: default port, comma list, case, trailing dot, ipv6", () => {
   assert.deepEqual(hostKeys("API.github.com"), ["api.github.com:443"]);
@@ -26,7 +27,7 @@ test("conflicts only on identical host:port keys", () => {
     { name: "b", hostPattern: "postman-echo.com" },
     { name: "w", hostPattern: "*.httpbin.org" },
     { name: "p", hostPattern: "httpbin.org:8443" },
-  ];
+  ] as const;
   const conflicts = findConflicts(services);
   assert.equal(conflicts.length, 1);
   assert.deepEqual(conflicts[0], { a: "a", b: "a2", keys: ["httpbin.org:443"] });
@@ -203,5 +204,121 @@ test("review: a bundle member that clashes with a chosen service is left out, no
   const r = expandEntries(["bundle:one", "c"], catalog);
   assert.deepEqual(r.services, ["c", "e"]);
   assert.deepEqual(r.leftOut, [{ service: "d", bundle: "one", with: "c", keys: ["api.example:443"] }]);
-  assert.match(describeLeftOut(r.leftOut[0]), /d \(bundle one\) is left out: it shares api.example:443 with c/);
+  assert.match(describeLeftOut(nth(r.leftOut, 0)), /d \(bundle one\) is left out: it shares api.example:443 with c/);
+});
+
+test("a left-out service can be taken instead of the one it clashes with", async () => {
+  const { expandEntries, describeAssignment, preferService, setSingleService } = await import("../shared/assignment");
+  const svc = (name: string, bundles: string[], hostPattern: string) => ({
+    name, type: "http" as const, description: null, hostPattern, allowedMethods: null, allowedPathPrefixes: null, bundles,
+  });
+  const catalog = [
+    svc("c", ["alpha"], "api.example"),
+    svc("d", ["beta"], "api.example"),
+    svc("e", ["beta"], "e.example"),
+    svc("f", ["alpha"], "f.example"),
+  ];
+  assert.match(describeAssignment(["bundle:beta", "c"], catalog), / · 1 service left out$/);
+
+  // The rival is a single entry: it goes, d takes its place.
+  const swapped = preferService(["bundle:beta", "c"], "d", catalog);
+  assert.deepEqual(swapped, ["bundle:beta", "d"]);
+  assert.deepEqual(expandEntries(swapped, catalog), { services: ["d", "e"], dropped: [], leftOut: [] });
+
+  // The rival comes with a whole bundle: that bundle stays, and leaves c out instead.
+  const both = ["bundle:alpha", "bundle:beta"];
+  assert.deepEqual(expandEntries(both, catalog).leftOut.map((l) => l.service), ["d"]);
+  const preferred = preferService(both, "d", catalog);
+  assert.deepEqual(preferred, ["bundle:alpha", "bundle:beta", "d"]);
+  const r = expandEntries(preferred, catalog);
+  assert.deepEqual(r.services, ["d", "e", "f"]);
+  assert.deepEqual(r.leftOut.map((l) => `${l.service}/${l.with}`), ["c/d"]);
+
+  // Switching off another member keeps the left-out one out, rather than making it a clashing single.
+  const rest = setSingleService(["bundle:beta", "c"], "e", false, catalog);
+  assert.deepEqual(rest, ["c"]);
+  assert.deepEqual(expandEntries(rest, catalog).services, ["c"]);
+
+  // A service on two hosts displaces a single entry and leaves a bundle member out.
+  const wide = [svc("c", [], "h1.example"), svc("d", ["beta"], "h1.example, h2.example"), svc("a-x", ["beta"], "h2.example")];
+  const taken = preferService(["bundle:beta", "c"], "d", wide);
+  assert.deepEqual(taken, ["bundle:beta", "d"]);
+  assert.deepEqual(expandEntries(taken, wide).leftOut.map((l) => l.service), ["a-x"]);
+});
+
+test("hardening: the Infisical URL takes plain http only for this machine", async () => {
+  const { infisicalUrlProblem } = await import("../shared/settings");
+  assert.equal(infisicalUrlProblem("https://eu.infisical.com"), null);
+  assert.equal(infisicalUrlProblem("http://127.0.0.1:8080"), null);
+  assert.equal(infisicalUrlProblem("http://localhost:8080"), null);
+  assert.equal(infisicalUrlProblem("http://[::1]:8080"), null);
+  assert.match(infisicalUrlProblem("http://infisical.internal") ?? "", /https/);
+});
+
+test("final review: the machine identity form says which Infisical the credentials go to", async () => {
+  const { credentialsUsedWith } = await import("../shared/settings");
+  assert.match(credentialsUsedWith("https://eu.infisical.com/"), /^Used with https:\/\/eu\.infisical\.com, the Infisical URL as saved/);
+  assert.doesNotMatch(credentialsUsedWith("https://user:pw@infisical.example"), /user|pw/);
+  assert.match(credentialsUsedWith(""), /No Infisical URL saved yet\. Save it under Infisical first/);
+});
+
+test("final review: a later request without an answer does not put off the check for an earlier one", async () => {
+  const { LeftoverChecks } = await import("../server/leftovers");
+  let clock = 0;
+  const runs: number[] = [];
+  const checks = new LeftoverChecks(
+    async () => {
+      runs.push(clock);
+      return { revoked: 0, failed: 0 };
+    },
+    () => clock,
+    5 * 60_000,
+    () => {},
+    () => true,
+  );
+  const vault = {} as import("../server/connection").Vault;
+  const passes = async (minutes: number) => {
+    clock = minutes * 60_000;
+    checks.tick();
+    await new Promise((r) => setImmediate(r));
+  };
+  checks.note(vault, "later"); // due at 5 minutes
+  await passes(4);
+  checks.note(vault, "later"); // due at 9 minutes
+  await passes(5);
+  assert.deepEqual(runs, [5 * 60_000], "the first is looked for when it is due");
+  await passes(6);
+  assert.equal(runs.length, 1, "the second is too recent: Infisical may still be creating it");
+  await passes(9);
+  assert.deepEqual(runs, [5 * 60_000, 9 * 60_000], "then it is looked for too");
+  await passes(20);
+  assert.equal(runs.length, 2, "nothing left to look for");
+});
+
+test("final review: building the variables again from an earlier result replaces this plugin's entries", () => {
+  const options = {
+    proxyUrl: "http://vault.internal:17323",
+    token: "tok-1",
+    caFile: "/ca.pem",
+    gitUrls: ["https://git.example/"],
+    generalProxy: true,
+    hostKeys: ["git.example:443"],
+  };
+  // An entry of the user's own, and two the daemon's environment holds.
+  const incoming = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.editor", GIT_CONFIG_VALUE_0: "vi" };
+  const first = buildEnv(options, incoming, { GIT_CONFIG_COUNT: "2" }).env;
+  assert.equal(first.GIT_CONFIG_COUNT, "4");
+  // Paseo may hand an agent's earlier variables back when it reopens it.
+  assert.deepEqual(buildEnv(options, first, { GIT_CONFIG_COUNT: "2" }).env, first, "the same, not appended again");
+  // A new token and settings without Git or the general proxy: nothing of the old session stays.
+  const next = buildEnv({ ...options, token: "tok-2", gitUrls: [], generalProxy: false, caFile: "" }, first, {}).env;
+  assert.ok(!JSON.stringify(next).includes("tok-1"), JSON.stringify(next));
+  assert.equal(next.GIT_CONFIG_COUNT, "1");
+  assert.equal(next.GIT_CONFIG_KEY_0, "core.editor");
+  assert.equal(next.AGENT_VAULT_CA_FILE, undefined);
+  assert.equal(next.HTTPS_PROXY, undefined);
+  // Starting from the daemon's numbering, the entries keep their place there too.
+  const fromDaemon = buildEnv(options, {}, { GIT_CONFIG_COUNT: "2" }).env;
+  assert.equal(fromDaemon.GIT_CONFIG_KEY_2, "http.https://git.example/.proxy");
+  assert.deepEqual(buildEnv(options, fromDaemon, { GIT_CONFIG_COUNT: "2" }).env, fromDaemon);
 });

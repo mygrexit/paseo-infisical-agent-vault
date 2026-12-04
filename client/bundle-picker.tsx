@@ -1,18 +1,22 @@
 import { useMemo, useState } from "react";
 import { View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { SettingsAction, SettingsCard, SettingsRow, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { SettingsAction, SettingsCard, SettingsRow, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import {
   bundleGroups,
   describeLeftOut,
   bundleOf,
   bundleState,
+  describeSwitchOnClash,
   entryLabel,
   expandEntries,
   isBundleEntry,
+  preferService,
   setSingleService,
   setWholeBundle,
+  switchOnClash,
   type BundleGroup,
+  type SwitchOnClash,
 } from "../shared/assignment";
 import { conflictsWith } from "../shared/hosts";
 import { assignmentEntrySchema } from "../shared/settings";
@@ -44,11 +48,15 @@ export function BundlePicker({
 }: {
   services: readonly CatalogService[];
   entries: readonly string[];
-  /** Gets a function from the latest saved entries to the new ones. */
-  onChange(change: (entries: readonly string[]) => string[]): void;
+  /**
+   * Gets a function from the latest saved entries to the new ones, which may differ from `entries`
+   * when another window saved meanwhile; resolves once the change is saved.
+   */
+  onChange(change: (entries: readonly string[]) => string[]): Promise<unknown> | void;
   disabled?: boolean;
   theme: PluginTheme;
 }) {
+  const toast = useToast();
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const groups = useMemo(() => bundleGroups(services), [services]);
   const { services: reachedList, dropped, leftOut } = useMemo(
@@ -86,7 +94,7 @@ export function BundlePicker({
         key={`${key}/${service.name}`}
         label={service.name}
         hint={
-          conflicts.length > 0
+          conflicts[0]
             ? `Shares ${conflicts[0].keys.join(", ")} with ${conflicts.map((c) => c.b).join(", ")}; one session cannot hold both`
             : through.length > 0
               ? `Comes with the whole bundle ${through.join(", ")}. Switching it off picks the rest of that bundle one by one.`
@@ -94,9 +102,38 @@ export function BundlePicker({
         }
         value={isOn}
         disabled={disabled || conflicts.length > 0}
-        onValueChange={(value) => onChange((latest) => setSingleService(latest, service.name, value, services))}
+        onValueChange={(value) => {
+          // The switch was offered for the list on screen; the saved list may by now use a service
+          // this one clashes with. Then the list stays as it is and the toast says why.
+          let clash: SwitchOnClash | null = null;
+          void Promise.resolve(
+            onChange((latest) => {
+              clash = value ? switchOnClash(latest, service.name, services) : null;
+              return setSingleService(latest, service.name, value, services);
+            }),
+          ).then(() => {
+            if (clash) toast.error(describeSwitchOnClash(clash));
+          });
+        }}
       />
     );
+  };
+
+  /** What "Use … instead" changes: single entries it removes and services then left out. */
+  const preferHint = (name: string) => {
+    const after = preferService(entries, name, services);
+    const removed = entries.filter((e) => !isBundleEntry(e) && !after.includes(e));
+    const before = new Set(leftOut.map((x) => x.service));
+    const nowOut = [...new Set(expandEntries(after, services).leftOut.map((x) => x.service))].filter(
+      (n) => !before.has(n),
+    );
+    return [
+      `Takes ${name} as a single service`,
+      removed.length > 0 ? `removes ${names(removed)} from this list` : "",
+      nowOut.length > 0 ? `${names(nowOut)} ${nowOut.length === 1 ? "is" : "are"} then left out` : "",
+    ]
+      .filter(Boolean)
+      .join("; ");
   };
 
   const card = (group: BundleGroup) => {
@@ -157,6 +194,23 @@ export function BundlePicker({
             onValueChange={(value) => onChange((latest) => setWholeBundle(latest, bundle, value, services))}
           />
         </View>
+        {groupLeftOut.map((l) => (
+          <SettingsAction
+            key={`use-${l.service}`}
+            label={`Use ${l.service} instead`}
+            hint={preferHint(l.service)}
+            actionLabel="Use"
+            disabled={disabled}
+            onPress={() =>
+              onChange((latest) =>
+                // Only while it is still left out in the saved list; another change may have solved it.
+                expandEntries(latest, services).leftOut.some((x) => x.service === l.service)
+                  ? preferService(latest, l.service, services)
+                  : [...latest],
+              )
+            }
+          />
+        ))}
         <SettingsAction
           label="Single services"
           hint={isOpen ? undefined : whole ? "See what the bundle brings, or pick parts of it" : "Pick services one by one"}

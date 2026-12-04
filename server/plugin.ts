@@ -19,6 +19,7 @@ import {
   type ConnectionTestResult,
 } from "../shared/rpc";
 import {
+  assignedServices,
   gitUrlProblem,
   infisicalUrlProblem,
   missingConnectionSettings,
@@ -28,19 +29,25 @@ import {
 } from "../shared/settings";
 import { UNTRUSTED_KEY } from "../shared/settings";
 import { Catalog } from "./catalog";
+import { connectionKey, makeConnection, type Connection, type Vault } from "./connection";
 import { runConnectionTest, type ConnectionTestDeps } from "./connection-test";
 import { CredentialStore } from "./credential-store";
 import { readSecretFile } from "./credentials";
 import { defaultDataDir } from "./data-dir";
 import { buildEnv } from "./env";
 import { InfisicalClient } from "./infisical";
+import { LeftoverChecks } from "./leftovers";
+import { HostLock, SerialQueue } from "./host-lock";
 import { fetchProxyCa, ProxyCaStore, type FetchedCa } from "./proxy-ca";
-import { SessionManager, VaultUnavailableError, type LiveSession, type VaultApi } from "./sessions";
+import { sameList, SessionManager, VaultUnavailableError, type LiveSession, type VaultApi } from "./sessions";
+import { UntrustedStore } from "./untrusted-store";
 
 const HOOK_BUDGET_MS = 10_000;
 const STOP_BUDGET_MS = 1_800;
 /** How long a launch waits for a CA fetch that is under way. */
 const CA_WAIT_MS = 2_000;
+/** How often the check for sessions an earlier run left behind is tried again after it failed. */
+const LEFTOVER_RETRY_MS = 5 * 60_000;
 
 
 export interface PluginDeps {
@@ -57,6 +64,16 @@ export interface PluginDeps {
   /** The plugin's own folder; defaults to `$PASEO_HOME/plugin-data/agent-vault`. */
   dataDir?: string;
   fetchCa?: (proxyUrl: string, signal?: AbortSignal) => Promise<FetchedCa>;
+  /** Makes the time limit of a start or a stop; replaceable for tests. Defaults to a timer. */
+  timeLimit?: (ms: number, purpose: "start" | "stop") => TimeLimit;
+  /** Runs `upkeep` every `ms` and returns what cancels it; replaceable for tests. */
+  every?: (ms: number, upkeep: () => void) => () => void;
+}
+
+/** A time limit as a signal, for work that should stop waiting once it has passed. */
+export interface TimeLimit {
+  signal: AbortSignal;
+  clear(): void;
 }
 
 /** A stable name for this daemon: machine name plus a short hash of its Paseo home. */
@@ -73,9 +90,16 @@ export function computeHostId(env: NodeJS.ProcessEnv = process.env): string {
   return `${name}-${hash}`;
 }
 
-/** `generation` counts credential writes, which change the identity behind the same paths. */
-function connectionKey(s: Settings, generation: number): string {
-  return JSON.stringify([s.infisicalUrl, s.projectId, s.clientIdFile, s.clientSecretFile, generation]);
+/** An address for a message, without any user name or password in it. */
+function shownUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    url.username = "";
+    url.password = "";
+    return url.toString();
+  } catch {
+    return "An address";
+  }
 }
 
 function connectionProblems(s: Settings): string[] {
@@ -85,7 +109,7 @@ function connectionProblems(s: Settings): string[] {
     proxyUrlProblem(s.proxyUrl),
     ...s.gitUrls.map((u) => {
       const p = gitUrlProblem(u);
-      return p ? `${u}: ${p}` : null;
+      return p ? `${shownUrl(u)}: ${p}` : null;
     }),
   ];
   for (const c of checks) if (c) problems.push(c);
@@ -100,6 +124,30 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+function budget(ms: number): TimeLimit {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
+function every(ms: number, upkeep: () => void): () => void {
+  const timer = setInterval(upkeep, ms);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+/** `promise`, or a `VaultUnavailableError` with `message` once `signal` aborts. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal, message: string): Promise<T> {
+  promise.catch(() => undefined);
+  if (signal.aborted) return Promise.reject(new VaultUnavailableError(message));
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new VaultUnavailableError(message));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
 interface WorkspaceInfo {
   projectId: string;
   projectName: string | null;
@@ -112,7 +160,14 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   const log = deps.log ?? ((m: string) => console.log(`[agent-vault] ${m}`));
   const daemonEnv = deps.daemonEnv ?? process.env;
   const hookBudget = deps.hookBudgetMs ?? HOOK_BUDGET_MS;
-  const manager = new SessionManager(deps.hostId ?? computeHostId(daemonEnv), now, log);
+  const timeLimit = deps.timeLimit ?? budget;
+  /** The settings as applied and the Infisical connection made from them; replaced, never changed. */
+  let connection: Connection | null = null;
+  let stopped = false;
+  /** The connection launches decide with: none once the plugin is stopping. */
+  const forLaunches = (): Connection | null => (stopped ? null : connection);
+  const lock = new HostLock();
+  const manager = new SessionManager(deps.hostId ?? computeHostId(daemonEnv), forLaunches, now, log);
   const settingsHandle = server.registerSettings(settingsDefinition);
   const dataDir = deps.dataDir ?? defaultDataDir(daemonEnv);
   const proxyCa = new ProxyCaStore(
@@ -120,16 +175,12 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     deps.fetchCa ?? fetchProxyCa,
     now,
     log,
-    () => (settings && !settings.caFile ? settings.proxyUrl : null),
+    () => (connection && !connection.settings.caFile ? connection.settings.proxyUrl : null),
   );
   const credentials = new CredentialStore(dataDir);
   let credentialGeneration = 0;
-  const untrusted = new Set<string>();
+  const untrusted = new UntrustedStore(dataDir);
   const workspaces = new Map<string, WorkspaceInfo>();
-  let settings: Settings | null = null;
-  let currentKey: string | null = null;
-  let stopped = false;
-  let queue: Promise<void> = Promise.resolve();
 
   const createApi =
     deps.createApi ??
@@ -147,64 +198,170 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     void proxyCa.refresh(s.proxyUrl).catch((error: Error) => log(`could not fetch the proxy's CA: ${error.message}`));
   }
 
+  /**
+   * Applies `next`. An ordinary change (assignment, proxy) puts a new connection object with the
+   * same vault in place at once and does not hold up launches. A change of the connection itself
+   * takes the host lock exclusively.
+   */
   async function apply(next: Settings): Promise<void> {
     refreshCaIfDue(next);
-    const key = connectionKey(next, credentialGeneration);
-    if (key !== currentKey) {
-      if (manager.getBackend()) {
-        const r = await manager.revokeAll("the Infisical connection changed");
-        if (r.revoked > 0) log(`revoked ${r.revoked} session(s) after a connection change`);
-      }
-      currentKey = key;
-      settings = next;
-      const complete =
-        missingConnectionSettings(next).filter((m) => m !== "proxy URL").length === 0 &&
-        !infisicalUrlProblem(next.infisicalUrl);
-      if (!complete) {
-        manager.setBackend(null);
-        return;
-      }
-      const api = createApi(next);
-      manager.setBackend({ settings: next, api, catalog: new Catalog((signal) => api.listServices(signal), now) });
-      void manager
-        .revokeLeftovers(timeoutSignal(20_000))
-        .then((n) => {
-          if (n > 0) log(`revoked ${n} session(s) left over from an earlier run`);
-        })
-        .catch((error: Error) => log(`could not check for leftover sessions: ${error.message}`));
+    if (connectionKey(next, credentialGeneration) === connection?.key) {
+      applyOrdinary(next);
       return;
     }
-    settings = next;
-    const backend = manager.getBackend();
-    if (!backend) return;
-    manager.setBackend({ ...backend, settings: next });
-    // Only sessions that no longer match are revoked, so a session fetched for the new
-    // assignment in the meantime stays.
-    for (const r of await manager.revokeChanged(next, "the assigned services changed")) {
-      log(`assignment of project ${r.projectId} changed; revoked ${r.revoked} session(s)`);
-    }
-  }
-
-  function enqueue(next: Settings): void {
-    queue = queue.then(() => (stopped ? undefined : apply(next))).catch((error: Error) => {
-      log(`could not apply settings: ${error.message}`);
+    await lock.exclusive(async () => {
+      const latest = await savedOr(next);
+      if (connectionKey(latest, credentialGeneration) === connection?.key) applyOrdinary(latest);
+      else await replaceConnection(latest);
     });
   }
 
+  /**
+   * Same vault, new settings. Sessions that no longer match are revoked in each project's turn,
+   * after the decisions made with the settings before; a session fetched for the new assignment
+   * in the meantime stays.
+   */
+  function applyOrdinary(next: Settings): void {
+    const before = connection!.settings;
+    connection = makeConnection(next, connection!.vault, connection!.key);
+    // Projects whose entries this change rewrote; in the others, only a session holding a service
+    // the assignment no longer reaches can go.
+    const touched = (projectId: string) =>
+      !sameList(assignedServices(before, projectId), assignedServices(next, projectId));
+    void manager
+      .revokeChanged("the assigned services changed", touched)
+      .then((list) => {
+        for (const r of list) log(`assignment of project ${r.projectId} changed; revoked ${r.revoked} session(s)`);
+      })
+      .catch((error: Error) => log(`could not revoke after an assignment change: ${error.message}`));
+  }
+
+  /** The settings as saved, or `fallback` while the document is invalid. */
+  async function savedOr(fallback: Settings): Promise<Settings> {
+    const state = await settingsHandle.read();
+    return state.status === "ready" ? (state.values as Settings) : fallback;
+  }
+
+  /**
+   * Puts a connection with a new vault in place. Runs with the host lock held exclusively: no
+   * launch runs or starts, so every session of the old vault is known here and none is added.
+   * The new connection is made from the settings as saved once the old sessions are revoked, so
+   * launches waiting for the lock go on with what was saved meanwhile.
+   */
+  async function replaceConnection(fallback: Settings): Promise<void> {
+    // After a stop there is no connection; the stop revokes what is left.
+    if (stopped) return;
+    const old = connection?.vault;
+    if (old) {
+      // Retired first: the old client revokes with the access token it has and never logs in
+      // again, as the credential files may hold another identity by now, meant for another
+      // Infisical. Revocations that fail are retried with it later.
+      old.api.retire?.();
+      const r = await manager.revokeAll("the Infisical connection changed");
+      if (r.revoked > 0) log(`revoked ${r.revoked} session(s) after a connection change`);
+      if (r.failed > 0) {
+        log(`${r.failed} session(s) of the previous connection could not be revoked; they stay valid until they expire unless a retry succeeds`);
+      }
+    }
+    const next = await savedOr(fallback);
+    // Nothing new after a stop began; the stop revokes what is left.
+    if (stopped) return;
+    refreshCaIfDue(next);
+    const key = connectionKey(next, credentialGeneration);
+    const complete =
+      missingConnectionSettings(next).filter((m) => m !== "proxy URL").length === 0 &&
+      !infisicalUrlProblem(next.infisicalUrl);
+    const vault = complete ? createVault(next) : null;
+    connection = makeConnection(next, vault, key);
+    // Checks still pending for the old vault stay and run with its retired client.
+    if (vault) leftovers.note(vault, "now");
+  }
+
+  function createVault(s: Settings): Vault {
+    const api = createApi(s);
+    // After each read, sessions that hold a service the list no longer gives them are revoked.
+    const vault: Vault = {
+      api,
+      catalog: new Catalog((signal) => api.listServices(signal), now, undefined, () => {
+        void manager.revokeWider(vault).then((list) => {
+          for (const r of list) log(`a service left the assignment of project ${r.projectId}; revoked ${r.revoked} session(s)`);
+        });
+      }),
+    };
+    return vault;
+  }
+
+  /**
+   * Revokes sessions an earlier run of this host left behind, per vault. Tried again every few
+   * minutes until the list was read and every leftover revoked, so a short outage at start does
+   * not keep them.
+   */
+  const leftovers = new LeftoverChecks(
+    (vault, signal) => manager.revokeLeftovers(vault.api, signal ?? timeoutSignal(20_000)),
+    now,
+    LEFTOVER_RETRY_MS,
+    log,
+    (vault) => connection?.vault === vault,
+  );
+  // A session request without a clear answer may have created a session nobody knows the ID of;
+  // a check a few minutes later revokes it, or the stop's.
+  manager.onUncertainCreate = (vault) => leftovers.note(vault, "later");
+  // Revocations a replaced client can no longer make: the check of the connection in use looks.
+  // During a connection change that is the next connection's first check.
+  manager.onHandOver = (api) => {
+    const vault = connection?.vault;
+    if (vault && vault.api !== api) leftovers.note(vault, "now");
+  };
+
+  /**
+   * Settings changes and credential changes, one after another. A settings change reads the
+   * document as saved when its turn comes, so no change puts older settings back in place.
+   */
+  const changes = new SerialQueue();
+  let applyQueued: Promise<void> | null = null;
+
+  /** Applies the settings as saved, in the next turn; calls while that turn waits share it. */
+  function applySaved(): Promise<void> {
+    if (!applyQueued) {
+      const queued: Promise<void> = changes
+        .run(async () => {
+          if (applyQueued === queued) applyQueued = null;
+          if (stopped) return;
+          const state = await settingsHandle.read();
+          if (state.status !== "ready") {
+            log("the settings document is invalid; fix it in the plugin settings");
+            return;
+          }
+          await apply(state.values as Settings);
+        })
+        .catch((error: Error) => log(`could not apply settings: ${error.message}`));
+      applyQueued = queued;
+    }
+    return applyQueued;
+  }
+
+  // The first turn reads what earlier runs stored.
+  void changes.run(() => Promise.all([proxyCa.load(), untrusted.load()]));
   // Paseo reruns the open hook of every live agent when the plugin starts. Hooks wait for the
   // first settings load, or they would reopen those agents without a session.
-  const initialLoad: Promise<void> = Promise.all([settingsHandle.read(), proxyCa.load()])
-    .then(([state]) => {
-      if (state.status === "ready") enqueue(state.values as Settings);
-      else log("the settings document is invalid; fix it in the plugin settings");
-      return queue;
-    })
-    .catch((error: Error) => log(`could not read the settings: ${error.message}`));
-  const unsubscribe = settingsHandle.subscribe((state) => {
-    if (state.status === "ready") enqueue(state.values as Settings);
-  });
+  const initialLoad: Promise<void> = applySaved();
+  const unsubscribe = settingsHandle.subscribe(() => void applySaved());
+
+  /**
+   * Whether a workspace gets no sessions, answered the way launches answer it (metadata and the
+   * plugin's own record). When the workspace cannot be read within 5 s: only the plugin's own
+   * record, or untrusted while that record is unreadable too.
+   */
+  async function isUntrusted(paseo: PaseoApi, workspaceId: string): Promise<boolean> {
+    try {
+      return (await withTimeout(resolveWorkspace(paseo, workspaceId), 5_000, "timeout")).untrusted;
+    } catch {
+      return untrusted.ready().then(() => untrusted.has(workspaceId), () => true);
+    }
+  }
 
   async function resolveWorkspace(paseo: PaseoApi, workspaceId: string): Promise<WorkspaceInfo> {
+    await untrusted.ready();
     const cached = workspaces.get(workspaceId);
     if (cached && now() - cached.at < 60_000) {
       return { ...cached, untrusted: cached.untrusted || untrusted.has(workspaceId) };
@@ -246,7 +403,8 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
 
   /**
    * The variables a launch in `workspaceId` gets, or null to leave it unchanged. Throws only when
-   * the host is set to refuse launches without a session.
+   * the host is set to refuse launches without a session. Everything counts toward one hook
+   * budget: waiting for the first settings load and for the host lock included.
    */
   async function grant(
     paseo: PaseoApi,
@@ -254,41 +412,53 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     incoming: Record<string, string>,
   ): Promise<Granted | null> {
     if (!workspaceId) return null;
-    await withTimeout(initialLoad, hookBudget, "settings not loaded").catch(() => undefined);
-    if (!settings) return null;
-    const current = settings;
+    const limit = timeLimit(hookBudget, "start");
     let projectId: string | null = null;
+    // Set once the settings are loaded; decides what a failure does.
+    let entry: Connection | null = null;
     try {
+      await untilAborted(initialLoad, limit.signal, "settings not loaded").catch(() => undefined);
+      entry = forLaunches();
+      if (!entry) return null;
       const work = (async () => {
-        const ws = await resolveWorkspace(paseo, workspaceId);
-        projectId = ws.projectId;
-        if (ws.untrusted) return null;
-        if (!manager.getBackend()) {
-          if (connectionProblems(current).length === 0) {
-            throw new VaultUnavailableError("Agent Vault is not ready yet");
+        const lease = await lock.shared(limit.signal);
+        // Past the budget the launch gives up and its lease ends, so from then on it changes no
+        // session state (see `SessionManager.acquire`); a fetch it started keeps a lease of its own.
+        limit.signal.addEventListener("abort", () => lease.release(), { once: true });
+        try {
+          const ws = await resolveWorkspace(paseo, workspaceId);
+          projectId = ws.projectId;
+          if (ws.untrusted) return null;
+          // Not configured: the plugin stays out of the way. The vault cannot change while the
+          // lease is held.
+          if (!forLaunches()?.vault) return null;
+          const granted = await manager.acquire(ws.projectId, ws.projectName, lease);
+          if (!granted) return null;
+          // From here on, one connection: the one the session goes with.
+          const { session, connection: used } = granted;
+          const settings = used.settings;
+          if (!settings.proxyUrl || proxyUrlProblem(settings.proxyUrl)) {
+            throw new VaultUnavailableError("Set a valid proxy URL in the Agent Vault settings");
           }
-          return null; // Not configured: the plugin stays out of the way.
+          const caFile = await caFileFor(settings);
+          return { session, projectId: ws.projectId, settings, caFile };
+        } finally {
+          lease.release();
         }
-        const session = await manager.acquire(ws.projectId, ws.projectName);
-        if (!session) return null;
-        if (!current.proxyUrl || proxyUrlProblem(current.proxyUrl)) {
-          throw new VaultUnavailableError("Set a valid proxy URL in the Agent Vault settings");
-        }
-        return { session, projectId: ws.projectId, caFile: await caFileFor(current) };
       })();
-      const result = await withTimeout(
+      const result = await untilAborted(
         work,
-        hookBudget,
+        limit.signal,
         `Agent Vault did not answer within ${Math.round(hookBudget / 1000)} s`,
       );
       if (!result) return null;
       const built = buildEnv(
         {
-          proxyUrl: current.proxyUrl,
+          proxyUrl: result.settings.proxyUrl,
           token: result.session.token,
           caFile: result.caFile,
-          gitUrls: current.gitUrls,
-          generalProxy: current.generalProxy,
+          gitUrls: result.settings.gitUrls,
+          generalProxy: result.settings.generalProxy,
           hostKeys: result.session.hostKeys,
         },
         incoming,
@@ -300,8 +470,10 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       const message = (error as Error).message;
       if (projectId) manager.recordError(projectId, message);
       log(`no session for workspace ${workspaceId}: ${message}`);
-      if (current.onFailure === "block") throw new Error(`Agent Vault: ${message}`);
+      if (entry?.settings.onFailure === "block") throw new Error(`Agent Vault: ${message}`);
       return null;
+    } finally {
+      limit.clear();
     }
   }
 
@@ -329,12 +501,17 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     }),
     server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
       if ((workspace as { untrusted?: boolean }).untrusted !== true) return;
-      untrusted.add(workspace.id);
-      // Remember it across restarts; Paseo tells plugins only at creation.
-      await paseo.workspaces
-        .ref(workspace.id)
-        .setMetadata({ [UNTRUSTED_KEY]: true })
-        .catch((error: Error) => log(`could not mark workspace ${workspace.id} untrusted: ${error.message}`));
+      // Remember it across restarts in two places; Paseo tells plugins only at creation.
+      const [file, metadata] = await Promise.allSettled([
+        untrusted.add(workspace.id),
+        paseo.workspaces.ref(workspace.id).setMetadata({ [UNTRUSTED_KEY]: true }),
+      ]);
+      if (file.status === "rejected" && metadata.status === "rejected") {
+        log(
+          `could not record workspace ${workspace.id} as untrusted; it gets no session until the plugin restarts: ` +
+            `${(file.reason as Error).message}`,
+        );
+      }
     }),
     server.addHook("agent.close.after", async ({ agent }) => {
       manager.untrackAgent(agent.id);
@@ -345,12 +522,11 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   ];
 
   server.handle(catalogRpc, async ({ refresh }) => {
-    const backend = manager.getBackend();
-    const problems = settings ? connectionProblems(settings) : ["The settings are not loaded yet"];
-    if (backend) {
+    const vault = connection?.vault;
+    if (vault) {
       try {
         await withTimeout(
-          refresh ? backend.catalog.refresh() : backend.catalog.get(60_000),
+          refresh ? vault.catalog.refresh() : vault.catalog.get(60_000),
           hookBudget,
           "Infisical did not answer within 10 s",
         );
@@ -358,7 +534,10 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
         // The snapshot carries the error.
       }
     }
-    const snap = backend?.catalog.snapshot();
+    // The connection as it is now: it may have changed during the read.
+    const current = connection;
+    const problems = current ? connectionProblems(current.settings) : ["The settings are not loaded yet"];
+    const snap = current?.vault?.catalog.snapshot();
     return {
       services: snap?.services ?? [],
       fetchedAt: snap?.fetchedAt ? new Date(snap.fetchedAt).toISOString() : null,
@@ -368,16 +547,16 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     };
   });
 
-  server.handle(statusRpc, async ({ projectId }) => {
-    const backend = manager.getBackend();
-    if (backend) {
-      await withTimeout(backend.catalog.get(60_000), 5_000, "timeout").catch(() => undefined);
-    }
+  server.handle(statusRpc, async ({ projectId, workspaceId }, { paseo }) => {
+    const vault = connection?.vault;
+    if (vault) await withTimeout(vault.catalog.get(60_000), 5_000, "timeout").catch(() => undefined);
     manager.prune();
-    return manager.status(projectId, settings);
+    return { ...manager.status(projectId, connection), untrusted: workspaceId ? await isUntrusted(paseo, workspaceId) : false };
   });
 
   server.handle(revokeRpc, async ({ projectId }) => {
+    // In the project's turn: sessions of the project being fetched now are revoked too, and
+    // launches of other projects go on.
     const r = await manager.revokeProject(projectId, "revoked from the panel");
     log(`revoked ${r.revoked} session(s) of project ${projectId} on request`);
     return r;
@@ -385,25 +564,31 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
 
   server.handle(restartRpc, async ({ projectId }, { paseo }) => {
     const agents = manager.staleAgents(projectId);
-    const results = await Promise.allSettled(agents.map((id) => paseo.agents.ref(id).reload()));
-    let failed = 0;
-    results.forEach((r, i) => {
-      if (r.status === "rejected") {
-        failed++;
-        // Keep agents that failed for a passing reason, so the card stays.
-        if (/not found|unknown agent|archived/i.test((r.reason as Error)?.message ?? "")) {
-          manager.untrackAgent(agents[i]);
+    const failures = await Promise.all(
+      agents.map(async (id) => {
+        try {
+          await paseo.agents.ref(id).reload();
+          return null;
+        } catch (reason) {
+          return { id, reason };
         }
-      }
-    });
+      }),
+    );
+    let failed = 0;
+    for (const f of failures) {
+      if (!f) continue;
+      failed++;
+      // Keep agents that failed for a passing reason, so the card stays.
+      if (/not found|unknown agent|archived/i.test((f.reason as Error)?.message ?? "")) manager.untrackAgent(f.id);
+    }
     manager.clearStaleTerminals(projectId);
     return { reloaded: agents.length - failed, failed };
   });
 
   server.handle(trustRpc, async ({ workspaceId }, { paseo }) => {
-    untrusted.delete(workspaceId);
-    workspaces.delete(workspaceId);
     await paseo.workspaces.ref(workspaceId).setMetadata({ [UNTRUSTED_KEY]: null });
+    await untrusted.delete(workspaceId);
+    workspaces.delete(workspaceId);
     log(`workspace ${workspaceId} allowed to get sessions`);
     return { ok: true };
   });
@@ -439,12 +624,14 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   });
 
   server.handle(proxyCaRpc, async ({ refresh, dismissChange }) => {
-    const current = settings;
-    if (!current) throw new Error("The settings are not loaded yet");
+    const asked = connection?.settings;
+    if (!asked) throw new Error("The settings are not loaded yet");
     if (dismissChange) await proxyCa.dismissChange();
-    if (refresh && !current.caFile && current.proxyUrl && !proxyUrlProblem(current.proxyUrl)) {
-      await proxyCa.refresh(current.proxyUrl).catch(() => undefined);
+    if (refresh && !asked.caFile && asked.proxyUrl && !proxyUrlProblem(asked.proxyUrl)) {
+      await proxyCa.refresh(asked.proxyUrl, { fresh: true }).catch(() => undefined);
     }
+    // The settings as they are now: they may have changed meanwhile.
+    const current = connection?.settings ?? asked;
     return proxyCa.status(current.caFile, current.proxyUrl);
   });
 
@@ -461,19 +648,34 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
 
   /**
    * Revokes this host's sessions while the old credentials are still on disk: once the files are
-   * replaced or gone, the old client could not log in again to revoke them.
+   * replaced or gone, the old client could not log in again to revoke them. Then sets that client
+   * aside. Only when the settings use the stored files; other files do not change here.
    */
-  async function revokeBeforeCredentialChange(): Promise<void> {
-    if (!settings || !credentials.inUse(settings) || !manager.getBackend()) return;
+  async function setAsideOldCredentials(): Promise<{ unrevoked: number; setAside: boolean }> {
+    const current = connection;
+    if (!current?.vault || !credentials.inUse(current.settings)) return { unrevoked: 0, setAside: false };
     const r = await manager.revokeAll("the credentials changed", timeoutSignal(10_000));
     if (r.revoked > 0) log(`revoked ${r.revoked} session(s) before changing the credentials`);
     if (r.failed > 0) log(`${r.failed} session(s) could not be revoked before changing the credentials`);
+    current.vault.api.retire?.();
+    return { unrevoked: r.failed, setAside: true };
   }
 
-  /** New or deleted credentials: drop sessions and the login of the old ones, as on a connection change. */
-  function credentialsChanged(): void {
+  /**
+   * After new or deleted credentials: a new vault, from the settings as saved, not as applied
+   * last. An invalid document leaves the settings as applied, as for any change.
+   */
+  async function reconnect(): Promise<void> {
     credentialGeneration++;
-    if (settings) enqueue(settings);
+    if (connection) await replaceConnection(connection.settings);
+  }
+
+  /**
+   * A credential change: in the turn of settings changes and with the host lock held exclusively,
+   * so it runs alone, after every launch under way, and connects anew before any launch goes on.
+   */
+  function credentialChange<T>(work: () => Promise<T>): Promise<T> {
+    return changes.run(() => lock.exclusive(work));
   }
 
   server.handle(credentialsRpc, async () => {
@@ -481,48 +683,83 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     return credentialsStatus(state.status === "ready" ? (state.values as Settings) : null);
   });
 
-  server.handle(saveCredentialsRpc, async ({ clientId, clientSecret }) => {
-    const state = await settingsHandle.read();
-    if (state.status === "ready" && credentials.setByHand(state.values as Settings)) {
-      throw new Error(
-        "The credential files are set by hand under Advanced. Clear both paths there to store the credentials here.",
-      );
-    }
-    await revokeBeforeCredentialChange();
-    const stored = await credentials.save(clientId, clientSecret);
-    log(`stored new client credentials in ${credentials.dir}`);
-    credentialsChanged();
-    return stored;
-  });
+  server.handle(saveCredentialsRpc, ({ clientId, clientSecret }) =>
+    credentialChange(async () => {
+      const state = await settingsHandle.read();
+      if (state.status === "ready" && credentials.setByHand(state.values as Settings)) {
+        throw new Error(
+          "The credential files are set by hand under Advanced. Clear both paths there to store the credentials here.",
+        );
+      }
+      // Refused values change nothing: checked before the old client is set aside.
+      credentials.check(clientId, clientSecret);
+      const { unrevoked, setAside } = await setAsideOldCredentials();
+      let saved = false;
+      try {
+        const stored = await credentials.save(clientId, clientSecret);
+        saved = true;
+        log(`stored new client credentials in ${credentials.dir}`);
+        return { ...stored, unrevoked };
+      } finally {
+        // Also after a failed write when the old client was set aside.
+        if (saved || setAside) await reconnect();
+      }
+    }),
+  );
 
-  server.handle(deleteCredentialsRpc, async () => {
-    await revokeBeforeCredentialChange();
-    const removed = await credentials.remove();
-    if (removed) {
-      log(`deleted the stored client credentials in ${credentials.dir}`);
-      credentialsChanged();
-    }
-    return { removed };
-  });
+  server.handle(deleteCredentialsRpc, () =>
+    credentialChange(async () => {
+      const { unrevoked, setAside } = await setAsideOldCredentials();
+      let removed = false;
+      try {
+        removed = await credentials.remove();
+        if (removed) log(`deleted the stored client credentials in ${credentials.dir}`);
+        return { removed, unrevoked };
+      } finally {
+        if (removed || setAside) await reconnect();
+      }
+    }),
+  );
 
-  const pruneTimer = setInterval(() => {
+  const stopUpkeep = (deps.every ?? every)(deps.pruneIntervalMs ?? 30_000, () => {
     manager.prune();
-    refreshCaIfDue(settings);
+    refreshCaIfDue(connection?.settings ?? null);
     void manager.flushRevokeQueue().catch(() => undefined);
-  }, deps.pruneIntervalMs ?? 30_000);
-  pruneTimer.unref?.();
+    leftovers.tick();
+  });
 
   return async () => {
+    // From now on no launch decides on a session (see `forLaunches`); fetches under way end in
+    // their project's turn, and changes waiting for the lock still see the connection they change.
     stopped = true;
-    clearInterval(pruneTimer);
+    stopUpkeep();
     unsubscribe();
     for (const remove of removers) remove();
-    // Paseo sends SIGTERM 2 s after asking the plugin to stop; revoke what fits in that time.
-    const r = await withTimeout(
-      manager.revokeAll("the plugin stopped", timeoutSignal(STOP_BUDGET_MS)),
-      STOP_BUDGET_MS + 100,
-      "timeout",
-    ).catch(() => null);
-    if (r && r.revoked > 0) log(`revoked ${r.revoked} session(s) on stop`);
+    // Exclusively: sessions being fetched now are revoked too, and no launch waiting for the lock
+    // gets a session afterwards. Paseo sends SIGTERM 2 s after asking the plugin to stop; revoke
+    // what fits in that time. Should launches hold the lock longer, this still runs once they end.
+    const limit = timeLimit(STOP_BUDGET_MS, "stop");
+    let last: Vault | null = null;
+    const stopping = lock.exclusive(async () => {
+      last = connection?.vault ?? null;
+      connection = null;
+      // Its own time from when it can run: when launches held it up past the stop's time and the
+      // process still runs, the revocations still get their chance.
+      const signal = limit.signal.aborted ? timeoutSignal(STOP_BUDGET_MS) : limit.signal;
+      // The checks still noted (a session request without an answer, the start's own) run now too.
+      const [r] = await Promise.all([manager.revokeAll("the plugin stopped", signal), leftovers.finish(signal, last)]);
+      return r;
+    });
+    const r = await untilAborted(stopping, limit.signal, "timeout").catch(() => null);
+    limit.clear();
+    if (!r) {
+      log(
+        "the stop ran out of time before every session was revoked; starts under way may still get a session, " +
+          "which the next start's check for leftovers revokes",
+      );
+      leftovers.report(connection?.vault ?? last);
+    } else if (r.revoked > 0) {
+      log(`revoked ${r.revoked} session(s) on stop`);
+    }
   };
 }

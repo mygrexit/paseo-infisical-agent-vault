@@ -13,8 +13,9 @@ function date(iso: string | null): string {
 /**
  * Rows for the proxy CA: where launches get it from, its fingerprint and expiry, and changes.
  * Returned as a list for the caller's card, so the card draws its dividers between them.
+ * `locked` holds the actions back, such as while the settings are saved.
  */
-export function useProxyCaRows(proxyUrl: string, caFile: string): ReactElement[] {
+export function useProxyCaRows(proxyUrl: string, caFile: string, locked = false): ReactElement[] {
   const invoke = useRpc(proxyCaRpc);
   const queryClient = useQueryClient();
   const toast = useToast();
@@ -60,7 +61,7 @@ export function useProxyCaRows(proxyUrl: string, caFile: string): ReactElement[]
         hint={`Fetched from the proxy, valid until ${date(s.validTo)}, checked ${date(s.fetchedAt)}.${plain}\n${s.fingerprint}\n${s.path}`}
         error={s.error ? `The last check failed: ${s.error}` : null}
         actionLabel={busy ? "Fetching..." : "Fetch again"}
-        disabled={busy}
+        disabled={busy || locked}
         onPress={() => void call({ refresh: true })}
       />
     ) : (
@@ -70,7 +71,7 @@ export function useProxyCaRows(proxyUrl: string, caFile: string): ReactElement[]
         hint={`Not fetched yet. Launches get no CA file until it is.${plain}`}
         error={s.error}
         actionLabel={busy ? "Fetching..." : "Fetch"}
-        disabled={busy}
+        disabled={busy || locked}
         onPress={() => void call({ refresh: true })}
       />
     ),
@@ -82,7 +83,7 @@ export function useProxyCaRows(proxyUrl: string, caFile: string): ReactElement[]
             hint={`On ${date(s.changed.at)}. Before: ${s.changed.previous}. If nobody renewed the proxy's certificate, check the proxy before you trust it.`}
             error="New CA"
             actionLabel="Dismiss"
-            disabled={busy}
+            disabled={busy || locked}
             onPress={() => void call({ dismissChange: true })}
           />,
         ]

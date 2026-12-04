@@ -46,6 +46,8 @@ export class MockInfisical {
   lockedOut = false;
   /** Answer logins with this status, such as 429 for a rate limit. */
   loginStatus: number | null = null;
+  /** Answer logins like a gateway that repeats the request body in its error. */
+  loginEcho = false;
   /** The CA this server hands out as an Agent Vault proxy at /_agent-vault/ca; null answers 404. */
   caPem: string | null = null;
   /** The mock's clock, replaceable for tests that move time forward. */
@@ -103,6 +105,7 @@ export class MockInfisical {
     if (req.method === "POST" && url.pathname === "/api/v1/auth/universal-auth/login") {
       this.loginAttempts++;
       if (this.loginStatus) return fail(this.loginStatus, "RateLimitExceeded", "Rate limit exceeded");
+      if (this.loginEcho) return fail(400, "BadRequest", `Rejected body ${JSON.stringify(body)}`);
       if (this.lockedOut) {
         return fail(401, "UnauthorizedError", "This identity auth method is temporarily locked, please try again later");
       }
@@ -155,16 +158,16 @@ export class MockInfisical {
         }
       }
       const chosen = names.map((n) => this.services.find((s) => s.name === n)!);
-      for (let i = 0; i < chosen.length; i++) {
-        for (let j = i + 1; j < chosen.length; j++) {
-          const a = chosen[i].hostPattern.split(",").map((h) => h.trim().toLowerCase());
-          const b = chosen[j].hostPattern.split(",").map((h) => h.trim().toLowerCase());
+      for (const [i, one] of chosen.entries()) {
+        for (const other of chosen.slice(i + 1)) {
+          const a = one.hostPattern.split(",").map((h) => h.trim().toLowerCase());
+          const b = other.hostPattern.split(",").map((h) => h.trim().toLowerCase());
           const shared = a.filter((h) => b.includes(h));
           if (shared.length) {
             return fail(
               400,
               "ServiceHostConflict",
-              `The services '${chosen[i].name}' and '${chosen[j].name}' both cover ${shared.join(", ")}:443, so one session can't carry both. Leave one of them out.`,
+              `The services '${one.name}' and '${other.name}' both cover ${shared.join(", ")}:443, so one session can't carry both. Leave one of them out.`,
             );
           }
         }
