@@ -97,6 +97,9 @@ function keepDraft(hostId: string, state: DraftState | null): void {
  */
 const savesUnderWay = new Map<string, Promise<boolean>>();
 
+/** The number of the latest catalog refresh per host; only that one shows its result. */
+const latestRefresh = new Map<string, number>();
+
 const EMPTY_PATHS = { clientIdFile: "", clientSecretFile: "" } as Settings;
 
 function hostOf(url: string): string {
@@ -166,7 +169,8 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
   // While a save runs every control that writes the draft or the settings below is locked, so the
   // draft cannot change before the save has ended.
   const [saving, setSaving] = useState(() => savesUnderWay.has(host.id));
-  const [refreshing, setRefreshing] = useState(false);
+  // Refreshes under way on this page.
+  const [refreshing, setRefreshing] = useState(0);
   const [removing, setRemoving] = useState<string | null>(null);
   // Once connected, the setup sections fold away behind one row; they stay open while not ready.
   const [showSetup, setShowSetup] = useState(false);
@@ -219,16 +223,22 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
     [values],
   );
 
+  // Only the latest refresh shows its result, so an older one that ends later, such as one still
+  // reading with the settings before a save, does not cover it.
   const refreshCatalog = useCallback(async () => {
-    setRefreshing(true);
+    const mine = (latestRefresh.get(host.id) ?? 0) + 1;
+    latestRefresh.set(host.id, mine);
+    const latest = () => latestRefresh.get(host.id) === mine;
+    setRefreshing((n) => n + 1);
     try {
-      queryClient.setQueryData(CATALOG_KEY, await getCatalog({ refresh: true }));
+      const next = await getCatalog({ refresh: true });
+      if (latest()) queryClient.setQueryData(CATALOG_KEY, next);
     } catch (error) {
-      toast.error((error as Error).message);
+      if (latest()) toast.error((error as Error).message);
     } finally {
-      setRefreshing(false);
+      setRefreshing((n) => n - 1);
     }
-  }, [getCatalog, queryClient, toast]);
+  }, [getCatalog, queryClient, toast, host.id]);
 
   /** Saves the given edited fields, or all of them; other edits stay in the draft. */
   const save = useCallback(
@@ -361,8 +371,8 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
           <SettingsAction
             label="Service list"
             hint="Read again after you granted or changed bundles in Infisical"
-            actionLabel={refreshing ? "Refreshing..." : "Refresh"}
-            disabled={refreshing}
+            actionLabel={refreshing > 0 ? "Refreshing..." : "Refresh"}
+            disabled={refreshing > 0}
             onPress={() => void refreshCatalog()}
           />
         </SettingsCard>
