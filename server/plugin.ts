@@ -347,6 +347,19 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   const initialLoad: Promise<void> = applySaved();
   const unsubscribe = settingsHandle.subscribe(() => void applySaved());
 
+  /**
+   * Whether a workspace gets no sessions, answered the way launches answer it (metadata and the
+   * plugin's own record). When the workspace cannot be read within 5 s: only the plugin's own
+   * record, or untrusted while that record is unreadable too.
+   */
+  async function isUntrusted(paseo: PaseoApi, workspaceId: string): Promise<boolean> {
+    try {
+      return (await withTimeout(resolveWorkspace(paseo, workspaceId), 5_000, "timeout")).untrusted;
+    } catch {
+      return untrusted.ready().then(() => untrusted.has(workspaceId), () => true);
+    }
+  }
+
   async function resolveWorkspace(paseo: PaseoApi, workspaceId: string): Promise<WorkspaceInfo> {
     await untrusted.ready();
     const cached = workspaces.get(workspaceId);
@@ -534,13 +547,11 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     };
   });
 
-  server.handle(statusRpc, async ({ projectId, workspaceId }) => {
+  server.handle(statusRpc, async ({ projectId, workspaceId }, { paseo }) => {
     const vault = connection?.vault;
     if (vault) await withTimeout(vault.catalog.get(60_000), 5_000, "timeout").catch(() => undefined);
     manager.prune();
-    // The connection as it is now, and the plugin's own record of untrusted workspaces too: it may
-    // hold a workspace whose metadata write failed.
-    return { ...manager.status(projectId, connection), untrusted: !!workspaceId && untrusted.has(workspaceId) };
+    return { ...manager.status(projectId, connection), untrusted: workspaceId ? await isUntrusted(paseo, workspaceId) : false };
   });
 
   server.handle(revokeRpc, async ({ projectId }) => {

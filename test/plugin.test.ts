@@ -1313,3 +1313,32 @@ test("final review: a gateway timeout to a session request is looked for later",
   assert.equal(mock.activeSessions().length, 0, "the check a few minutes later revoked it");
   await stop();
 });
+
+test("review 4: restart needed gives the reason of the session the agent uses, not an older one", async () => {
+  let now = Date.now();
+  mock.now = () => now;
+  const { h, stop } = start({ assignments: { "prj-a": ["test-b"] }, sessionTtlHours: 1 }, { now: () => now });
+  assert.ok(await h.runHook("agent.open.before", { request: openRequest() }));
+  assert.equal((await h.rpc("agent-vault.revoke", { projectId: "prj-a" })).revoked, 1);
+  let status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.equal(status.restartNeeded?.reason, "revoked from the panel");
+  assert.ok(await h.runHook("agent.open.before", { request: openRequest() }));
+  now += 3_600_001;
+  status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.equal(status.restartNeeded?.agents, 1);
+  assert.equal(status.restartNeeded?.reason, "the session expired");
+  await stop();
+});
+
+test("review 4: status reports a workspace blocked by its metadata alone as untrusted", async () => {
+  const { h, stop } = start({ assignments: { "prj-a": ["test-b"] } });
+  h.workspaces.set("ws-a", { id: "ws-a", projectId: "prj-a", projectDisplayName: "Alpha", metadata: { "agent-vault.untrusted": true } });
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-a", workspaceId: "ws-a" });
+  assert.equal(status.untrusted, true);
+  assert.equal(
+    (await h.rpc("agent-vault.status", { projectId: "prj-a", workspaceId: "ws-a2" })).untrusted,
+    false,
+  );
+  await stop();
+});

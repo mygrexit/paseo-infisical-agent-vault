@@ -69,8 +69,11 @@ interface ProjectState {
   found: { api: VaultApi; dropped: string[]; conflicts: string[] } | null;
   agents: Map<string, string>;
   terminals: Map<string, number>;
-  /** Why sessions of this project last ended early, shown with "restart needed". */
-  endReason: string | null;
+  /**
+   * Why each session that ended early ended, for "restart needed", kept while agents or terminals
+   * still refer to it. A session that is not here ended by expiring.
+   */
+  ended: Map<string, string>;
 }
 
 export const SESSION_LABEL_MAX = 128;
@@ -474,7 +477,7 @@ export class SessionManager {
       ids.push(s.id);
     }
     if (state.current && !state.sessions.has(state.current.id)) state.current = null;
-    if (ids.length > 0) state.endReason = reason;
+    for (const id of ids) state.ended.set(id, reason);
     return ids;
   }
 
@@ -601,7 +604,12 @@ export class SessionManager {
     let terminals = 0;
     for (const [sessionId, count] of state.terminals) if (this.isDead(state, sessionId)) terminals += count;
     if (agents === 0 && terminals === 0) return null;
-    return { agents, terminals, reason: state.endReason ?? "the session expired" };
+    // Each from the sessions they use, so an older session's end never explains a newer one's.
+    const reasons = new Set<string>();
+    for (const sessionId of [...state.agents.values(), ...state.terminals.keys()]) {
+      if (this.isDead(state, sessionId)) reasons.add(state.ended.get(sessionId) ?? "the session expired");
+    }
+    return { agents, terminals, reason: [...reasons].join(" and ") };
   }
 
   /** Agents of a project that run with a revoked or expired session. */
@@ -626,10 +634,12 @@ export class SessionManager {
    */
   prune(): void {
     for (const state of this.projects.values()) {
+      for (const id of state.ended.keys()) {
+        if (![...state.agents.values()].includes(id) && !state.terminals.has(id)) state.ended.delete(id);
+      }
       if (state.current && !this.isLive(state.current)) state.current = null;
       for (const [id, s] of state.sessions) {
         if (s.revoked || s.expiresAt === null || s.expiresAt > this.now()) continue;
-        if (state.endReason === null) state.endReason = "the session expired";
         // Keep the record while agents or terminals refer to it, for "restart needed", and while
         // Infisical may still accept it, so a revocation still reaches it.
         const referenced = [...state.agents.values()].includes(id) || state.terminals.has(id);
@@ -655,7 +665,7 @@ export class SessionManager {
         found: null,
         agents: new Map(),
         terminals: new Map(),
-        endReason: null,
+        ended: new Map(),
       };
       this.projects.set(projectId, state);
     }

@@ -19,6 +19,7 @@
 - Switching off one service of a bundle no longer turns a left-out service into a clashing one
 - Switching off one service of a bundle takes in the members that were left out only because of it
 - Settings fields are locked while a save runs
+- *Restart needed* names why the agents' own sessions ended, not why an earlier one did
 - A service list refresh that ends after a newer one no longer replaces its result
 - No session is fetched with the old Infisical connection while its sessions are revoked, and the old client no
   longer logs in again, so it cannot send newly stored credentials to the previous Infisical
