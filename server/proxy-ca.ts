@@ -205,13 +205,7 @@ export class ProxyCaStore {
     if (!fetches) {
       fetches = new SharedRead(() =>
         this.fetchCa(url, timeoutSignal(10_000))
-          .then((ca) => {
-            const current = this.currentProxy();
-            // The store keeps one CA, for the proxy launches use now; a CA fetched from a proxy
-            // that was replaced meanwhile must not take its place.
-            if (current !== null && normalize(current) !== url) return;
-            return this.store(url, ca);
-          })
+          .then((ca) => this.store(url, ca, { onlyCurrent: true }))
           .catch((error: Error) => {
             this.error = { proxyUrl: url, message: error.message };
             this.failedAt.set(url, this.now());
@@ -228,11 +222,17 @@ export class ProxyCaStore {
     await this.fetches.get(normalize(proxyUrl))?.settled();
   }
 
-  /** Keeps a CA fetched from `proxyUrl`, for example by the connection test. */
-  store(proxyUrl: string, ca: FetchedCa): Promise<void> {
+  /**
+   * Keeps a CA fetched from `proxyUrl`, for example by the connection test. With `onlyCurrent`,
+   * only while `proxyUrl` is the proxy launches use, checked when the write's turn comes: the store
+   * keeps one CA, and one from a proxy replaced meanwhile must not take its place.
+   */
+  store(proxyUrl: string, ca: FetchedCa, options: { onlyCurrent?: boolean } = {}): Promise<void> {
     const url = normalize(proxyUrl);
     // Writes run one after another, so the file and the record always match.
     const next = this.chain.then(async () => {
+      const current = options.onlyCurrent ? this.currentProxy() : null;
+      if (current !== null && normalize(current) !== url) return;
       const previous = this.state;
       const fetchedAt = new Date(this.now()).toISOString();
       // Written every time, so a file deleted in the meantime comes back.

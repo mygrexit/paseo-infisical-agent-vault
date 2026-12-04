@@ -171,6 +171,36 @@ test("review: a CA from a proxy that is no longer configured is dropped", async 
   assert.equal(store.pathFor("http://a:1"), "");
 });
 
+test("final review: a CA whose write waits while the proxy changes is dropped", async () => {
+  // The proxy is still a when its CA arrives, but the write waits behind another one; the proxy
+  // changes to b meanwhile. Before the fix, the check ran when the CA arrived, and a's CA was
+  // stored after the change.
+  const dir = join(mkdtempSync(join(tmpdir(), "av-ca-")), "store");
+  let current = "http://a:1";
+  const ca = await fetchProxyCa(mock.url);
+  let arrived!: () => void;
+  const fetched = new Promise<void>((r) => (arrived = r));
+  const store = new ProxyCaStore(
+    dir,
+    async () => {
+      arrived();
+      return ca;
+    },
+    Date.now,
+    () => {},
+    () => current,
+  );
+  const earlier = store.store("http://z:1", ca); // keeps the write queue busy with file access
+  const a = store.refresh("http://a:1");
+  await fetched;
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  current = "http://b:1";
+  await earlier;
+  await a;
+  assert.equal(store.pathFor("http://a:1"), "", "not stored for a proxy no longer in use");
+  assert.equal(store.pathFor("http://z:1"), join(dir, "proxy-ca.pem"));
+});
+
 test("review: switching back to a proxy fetches its CA at once; a failure waits", async () => {
   const dir = join(mkdtempSync(join(tmpdir(), "av-ca-")), "store");
   let fail = false;
