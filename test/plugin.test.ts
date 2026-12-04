@@ -955,3 +955,95 @@ test("review 3: a stop that runs out of time says so", async () => {
   await launch;
   await settle(100);
 });
+
+/** A client whose session requests reach Infisical but whose answers are lost when `lossy` says so. */
+function lossyApi(s: any, options: { lossy: () => boolean; listDelayMs?: number }) {
+  const real = new InfisicalClient({ baseUrl: s.infisicalUrl, projectId: s.projectId, readClientId: async () => CLIENT_ID, readClientSecret: async () => CLIENT_SECRET });
+  return {
+    listServices: (signal?: AbortSignal) => real.listServices(signal),
+    revokeSession: (id: string, signal?: AbortSignal) => real.revokeSession(id, signal),
+    retire: () => real.retire(),
+    listOwnActiveSessions: async (metadata: Record<string, string>, signal?: AbortSignal) => {
+      const list = await real.listOwnActiveSessions(metadata, signal);
+      await settle(options.listDelayMs ?? 0);
+      return list;
+    },
+    createSession: async (input: any, signal?: AbortSignal) => {
+      const created = await real.createSession(input, signal);
+      if (options.lossy()) throw new InfisicalError("Infisical did not answer in time", null, null);
+      return created;
+    },
+  };
+}
+
+test("review 3: a session request without an answer during a check for leftovers is looked for later", async () => {
+  let clock = Date.now();
+  // The check for leftovers at start reads its list at once and gets the answer 300 ms later.
+  const { h, stop } = start(
+    { defaultServices: ["test-b"] },
+    { now: () => clock, pruneIntervalMs: 20, createApi: (s: any) => lossyApi(s, { lossy: () => true, listDelayMs: 300 }) },
+  );
+  await settle(20);
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  assert.equal(mock.activeSessions().length, 1, "Infisical created the session");
+  await settle(400); // the check ends
+  clock += 6 * 60_000;
+  await settle(500);
+  clock += 6 * 60_000;
+  await settle(500);
+  assert.equal(mock.activeSessions().length, 0, "the later check revoked it");
+  await stop();
+});
+
+test("review 3: a session request without an answer is looked for after a connection change", async () => {
+  const other = await new MockInfisical().start();
+  try {
+    other.services = mock.services;
+    let clock = Date.now();
+    const { h, stop, logs } = start(
+      { defaultServices: ["test-b"] },
+      { now: () => clock, pruneIntervalMs: 20, createApi: (s: any) => lossyApi(s, { lossy: () => s.infisicalUrl === mock.url }) },
+    );
+    await settle(200);
+    assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+    assert.equal(mock.activeSessions().length, 1, "Infisical created the session");
+    h.setSettings({ infisicalUrl: other.url });
+    await settle(200);
+    for (let i = 0; i < 3; i++) {
+      clock += 6 * 60_000;
+      await settle(200);
+    }
+    assert.equal(mock.activeSessions().length, 0, "the old connection's client looked and revoked it");
+    assert.ok(logs.some((l) => /revoked 1 session\(s\) left over/.test(l)));
+    await stop();
+  } finally {
+    await other.stop();
+  }
+});
+
+test("review 3: an old connection's check for leftovers that cannot log in says the sessions may stay", async () => {
+  const other = await new MockInfisical().start();
+  try {
+    other.services = mock.services;
+    let clock = Date.now();
+    const { h, stop, logs } = start(
+      { defaultServices: ["test-b"] },
+      { now: () => clock, pruneIntervalMs: 20, createApi: (s: any) => lossyApi(s, { lossy: () => s.infisicalUrl === mock.url }) },
+    );
+    await settle(200);
+    await h.runHook("agent.open.before", { request: openRequest() });
+    h.setSettings({ infisicalUrl: other.url });
+    await settle(200);
+    mock.expireAccessTokens(); // the retired client's access token is no longer accepted
+    clock += 6 * 60_000;
+    await settle(200);
+    assert.ok(logs.some((l) => /previous Infisical connection may have left active; they may stay active until they expire/.test(l)));
+    const attempts = mock.calls.filter((c) => c.path.endsWith("/sessions") && c.path.includes("agent-vault")).length;
+    clock += 6 * 60_000;
+    await settle(200);
+    assert.equal(mock.calls.filter((c) => c.path.endsWith("/sessions") && c.path.includes("agent-vault")).length, attempts, "not tried again");
+    await stop();
+  } finally {
+    await other.stop();
+  }
+});

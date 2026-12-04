@@ -7,6 +7,9 @@ import type { CatalogService } from "../shared/rpc";
  * or a request body.
  */
 
+/** The code of the error a retired client gives once it would have to log in again. */
+export const CONNECTION_REPLACED = "ConnectionReplaced";
+
 export class InfisicalError extends Error {
   constructor(
     message: string,
@@ -195,7 +198,11 @@ export class InfisicalClient {
   private async login(signal?: AbortSignal): Promise<string> {
     if (this.accessToken && this.now() < this.accessTokenExpiresAt - 60_000) return this.accessToken;
     if (this.retired) {
-      throw new InfisicalError("The Infisical connection was replaced; its access token is no longer valid", null, null);
+      throw new InfisicalError(
+        "The Infisical connection was replaced; its access token is no longer valid",
+        null,
+        CONNECTION_REPLACED,
+      );
     }
     if (!this.loginInFlight) {
       this.loginInFlight = (async () => {

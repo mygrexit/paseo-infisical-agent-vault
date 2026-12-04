@@ -35,6 +35,7 @@ import { readSecretFile } from "./credentials";
 import { defaultDataDir } from "./data-dir";
 import { buildEnv } from "./env";
 import { InfisicalClient } from "./infisical";
+import { LeftoverChecks } from "./leftovers";
 import { HostLock, SerialQueue } from "./host-lock";
 import { fetchProxyCa, ProxyCaStore, type FetchedCa } from "./proxy-ca";
 import { SessionManager, VaultUnavailableError, type LiveSession, type VaultApi } from "./sessions";
@@ -266,8 +267,8 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       !infisicalUrlProblem(next.infisicalUrl);
     const vault = complete ? createVault(next) : null;
     connection = makeConnection(next, vault, key);
-    leftovers = vault ? { vault, lastTry: 0, running: false } : null;
-    checkLeftovers();
+    // Checks still pending for the old vault stay and run with its retired client.
+    if (vault) leftovers.note(vault, "now");
   }
 
   function createVault(s: Settings): Vault {
@@ -285,32 +286,22 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   }
 
   /**
-   * Revokes sessions an earlier run of this host left behind. Tried again every few minutes until
-   * the list was read and every leftover revoked, so a short outage at start does not keep them.
+   * Revokes sessions an earlier run of this host left behind, per vault. Tried again every few
+   * minutes until the list was read and every leftover revoked, so a short outage at start does
+   * not keep them.
    */
-  let leftovers: { vault: Vault; lastTry: number; running: boolean } | null = null;
+  const leftovers = new LeftoverChecks(
+    (vault) => manager.revokeLeftovers(vault.api, timeoutSignal(20_000)),
+    now,
+    LEFTOVER_RETRY_MS,
+    log,
+    (vault) => connection?.vault === vault,
+  );
   // A session request without a clear answer may have created a session nobody knows the ID of;
-  // the next check, a few minutes later, revokes it.
-  manager.onUncertainCreate = (api) => {
-    const vault = connection?.vault;
-    if (vault?.api === api && leftovers?.vault !== vault) leftovers = { vault, lastTry: now(), running: false };
+  // a check a few minutes later revokes it.
+  manager.onUncertainCreate = (vault) => {
+    if (!stopped) leftovers.note(vault, "later");
   };
-  function checkLeftovers(): void {
-    const pending = leftovers;
-    if (!pending || pending.running) return;
-    pending.running = true;
-    pending.lastTry = now();
-    void manager
-      .revokeLeftovers(pending.vault.api, timeoutSignal(20_000))
-      .then((r) => {
-        if (r.revoked > 0) log(`revoked ${r.revoked} session(s) left over from an earlier run`);
-        if (r.failed === 0 && leftovers === pending) leftovers = null;
-      })
-      .catch((error: Error) => log(`could not check for leftover sessions: ${error.message}`))
-      .finally(() => {
-        pending.running = false;
-      });
-  }
 
   /**
    * Settings changes and credential changes, one after another. A settings change reads the
@@ -704,7 +695,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     manager.prune();
     refreshCaIfDue(connection?.settings ?? null);
     void manager.flushRevokeQueue().catch(() => undefined);
-    if (leftovers && now() - leftovers.lastTry >= LEFTOVER_RETRY_MS) checkLeftovers();
+    leftovers.tick();
   });
 
   return async () => {
@@ -720,7 +711,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     const limit = timeLimit(STOP_BUDGET_MS, "stop");
     const stopping = lock.exclusive(async () => {
       connection = null;
-      leftovers = null;
+      leftovers.clear();
       return manager.revokeAll("the plugin stopped", limit.signal);
     });
     const r = await untilAborted(stopping, limit.signal, "timeout").catch(() => null);

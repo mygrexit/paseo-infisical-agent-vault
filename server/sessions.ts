@@ -89,9 +89,9 @@ export class SessionManager {
   private readonly revokeQueue = new Map<string, LiveSession>();
   /**
    * Called when a session request failed in a way that leaves open whether Infisical created the
-   * session (no answer, a server error), so the plugin can look for it later.
+   * session (no answer, a server error), so the plugin can look for it later in that vault.
    */
-  onUncertainCreate: (api: VaultApi) => void = () => {};
+  onUncertainCreate: (vault: Vault) => void = () => {};
 
   constructor(
     readonly hostId: string,
@@ -318,7 +318,7 @@ export class SessionManager {
     } catch (error) {
       // Infisical refused the request (4xx): no session exists. Otherwise one may.
       const status = error instanceof InfisicalError ? error.status : null;
-      if (status === null || status < 400 || status >= 500) this.onUncertainCreate(api);
+      if (status === null || status < 400 || status >= 500) this.onUncertainCreate(connection.vault);
       throw new VaultUnavailableError((error as Error).message);
     }
     const ttlMs = settings.sessionTtlHours * 3_600_000;
