@@ -4,6 +4,7 @@
 
 - A fetched proxy CA is handed to launches only once its record is written, and a stop waits for writes under
   way, so a restart right after the first fetch still finds the CA
+- Releases from GitHub Actions are staged on npm and go live once a maintainer approves them
 
 ## 1.1.0
 

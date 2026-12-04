@@ -11,6 +11,15 @@ Keep pull requests small, with a short, neutral description of what changed and 
 [docs/invariants.md](docs/invariants.md) lists the invariants the tests check, each with its test, and how to
 run the random tests with other seeds.
 
+## Releasing
+
+1. Raise `version` in `package.json` (and `package-lock.json`, `npm version <x.y.z> --no-git-tag-version`) and
+   add a section to `CHANGELOG.md`, in a pull request.
+2. After the merge, tag the merge commit `v<x.y.z>` and create a GitHub release from it.
+3. The tag runs `.github/workflows/publish.yml`: typecheck, tests, then `npm stage publish` through npm's trusted
+   publishing (no token). A maintainer approves the staged version on npmjs.com (*Staged Packages*, 2FA); only
+   then is it live.
+
 ## Fixing a bug: one-off or a class?
 
 Before fixing a bug, decide which of the two it is, and say so in the pull request.
