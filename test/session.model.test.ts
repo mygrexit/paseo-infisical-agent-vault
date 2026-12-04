@@ -33,13 +33,8 @@ import {
  * (node --import tsx --test test/session.model.test.ts); next to other busy processes, file access
  * can end at another point and change the interleaving.
  *
- * What the current code does not keep yet is excluded from the random test below and kept as
- * todo tests at the end, with the smallest sequence found:
- * - S1-strict: an operation completes while a session it must end is still being created, or while
- *   another such operation runs. Those sessions are revoked shortly afterwards (S1 holds once all
- *   has settled), but not by the time the operation reports that it is done.
- * - S2-latest: after a credential change during a settings change, the plugin goes back to the
- *   older settings.
+ * All invariants are checked in full, including the parts PR 2 found the code did not keep yet
+ * (S1-strict, S2-latest, S3-asked); the examples at the end are the smallest cases it found.
  */
 
 const params = {
@@ -168,20 +163,9 @@ async function property(which: Set<Invariant>, options: Partial<fc.Parameters<un
   );
 }
 
-/** What the current code keeps; see the note at the top for what is left out and why. */
-const KEPT: Invariant[] = ["S1", "S1-known", "S1-handout", "S2", "S3", "S3-asked", "S4", "S6"];
-
-test("session model: S1 (as far as kept), S2, S3 (also against the catalog as asked for), S4 and S6 hold over random event sequences", async () => {
-  await property(new Set(KEPT));
+test("session model: S1, S2, S3, S4 and S6 hold in full over random event sequences", async () => {
+  await property(new Set(ALL_INVARIANTS));
 });
-
-test(
-  "session model: S1, S2 and S3 in full over random event sequences",
-  { todo: "S1-strict fails within the first runs; PR 3's host-level lock makes it hold" },
-  async () => {
-    await property(new Set(ALL_INVARIANTS), { numRuns: 20, endOnFailure: true });
-  },
-);
 
 // ---- The smallest cases found, as fixed examples ----
 
@@ -236,83 +220,67 @@ async function launchUnderWay(w: World, pacer: ManualPacer): Promise<void> {
   await waitUntil(w, () => pacer.waiting(CREATE_ANSWER) > 0);
 }
 
-test(
-  "example: a panel revoke completes while a session of the project is being created",
-  {
-    todo:
-      "S1 (strict): launch in wsA1, hold Infisical's answer to the session request, panel revoke of prj-a, " +
-      "let the answer through. The revoke answers before the session is revoked; the late session is revoked " +
-      "afterwards. Class: operations interleave with launches; PR 3: host-level lock (revoke waits for running launches).",
-  },
-  async () => {
-    const found = await example(["S1-strict"], async (w, pacer) => {
-      await launchUnderWay(w, pacer);
-      w.run({ t: "revoke", project: "prj-a" }, 1);
-      const op = lastOp(w);
-      await waitUntil(w, () => op.end !== null);
-      pacer.release(CREATE_ANSWER);
-    });
-    assert.deepEqual(found, []);
-  },
-);
+/**
+ * An operation started while `held` is held waits for it: it has not completed once everything
+ * else has gone quiet. Then `held` goes through and the operation completes. The wait is short,
+ * well within the time a stop has (Paseo ends a plugin 2 s after asking it to stop).
+ */
+async function waitsFor(w: World, pacer: ManualPacer, held: RegExp, done: () => boolean): Promise<void> {
+  await w.quiet();
+  await new Promise((r) => setTimeout(r, 100));
+  await w.quiet();
+  assert.equal(done(), false, "the operation completed while what it must wait for was held");
+  pacer.release(held);
+  await waitUntil(w, done);
+}
 
-test(
-  "example: the plugin stops while a session is being created",
-  {
-    todo:
-      "S1 (strict): launch in wsA1, hold the answer to the session request, stop, let the answer through. " +
-      "Same class as the panel revoke; PR 3: stop takes the lock exclusively and waits for running launches.",
-  },
-  async () => {
-    const found = await example(["S1-strict"], async (w, pacer) => {
-      await launchUnderWay(w, pacer);
-      w.run({ t: "stop" }, 1);
-      const op = lastOp(w);
-      await waitUntil(w, () => op.end !== null);
-      pacer.release(CREATE_ANSWER);
-    });
-    assert.deepEqual(found, []);
-  },
-);
+/*
+ * The examples below are the cases PR 2 found. There, each operation completed while Infisical's
+ * answer to a request under way was held, and the late session was revoked only afterwards. Now
+ * an operation waits for what is under way, so it cannot complete while that answer is held: each
+ * example checks that it waits, lets the answer through, and then checks the invariant.
+ */
 
-test(
-  "example: a connection change completes while a session is being created",
-  {
-    todo:
-      "S1 (strict): launch in wsA1, hold the answer to the session request, change the connection to " +
-      "Infisical B, let the answer through. The new connection is in use before the old session is revoked. " +
-      "Same class; PR 3: connection change takes the lock exclusively.",
-  },
-  async () => {
-    const found = await example(["S1-strict"], async (w, pacer) => {
-      await launchUnderWay(w, pacer);
-      w.run({ t: "connection", to: "B", pick: 0 }, 1);
-      await waitUntil(w, () => w.ops.some((o) => o.kind === "connection" && o.end !== null));
-      pacer.release(CREATE_ANSWER);
-    });
-    assert.deepEqual(found, []);
-  },
-);
+test("example: a panel revoke waits for a session of the project that is being created", async () => {
+  // Launch in wsA1, hold Infisical's answer to the session request, panel revoke of prj-a.
+  const found = await example(["S1-strict"], async (w, pacer) => {
+    await launchUnderWay(w, pacer);
+    w.run({ t: "revoke", project: "prj-a" }, 1);
+    const op = lastOp(w);
+    await waitsFor(w, pacer, CREATE_ANSWER, () => op.end !== null);
+  });
+  assert.deepEqual(found, []);
+});
 
-test(
-  "example: a credential change completes while a session is being created",
-  {
-    todo:
-      "S1 (strict): launch in wsA1, hold the answer to the session request, save credentials, let the answer " +
-      "through. The save answers before the session made with the old credentials is revoked. Same class; " +
-      "PR 3: credential change takes the lock exclusively.",
-  },
-  async () => {
-    const found = await example(["S1-strict"], async (w, pacer) => {
-      await launchUnderWay(w, pacer);
-      w.run({ t: "credSave" }, 1);
-      const op = lastOp(w);
-      await waitUntil(w, () => op.end !== null);
-      pacer.release(CREATE_ANSWER);
-    });
-    assert.deepEqual(found, []);
-  },
-);
+test("example: a stop waits for a session that is being created", async () => {
+  const found = await example(["S1-strict"], async (w, pacer) => {
+    await launchUnderWay(w, pacer);
+    w.run({ t: "stop" }, 1);
+    const op = lastOp(w);
+    await waitsFor(w, pacer, CREATE_ANSWER, () => op.end !== null);
+  });
+  assert.deepEqual(found, []);
+});
+
+test("example: a connection change waits for a session that is being created", async () => {
+  // The change to Infisical B completes when the plugin first uses the new client.
+  const found = await example(["S1-strict"], async (w, pacer) => {
+    await launchUnderWay(w, pacer);
+    w.run({ t: "connection", to: "B", pick: 0 }, 1);
+    await waitsFor(w, pacer, CREATE_ANSWER, () => w.ops.some((o) => o.kind === "connection" && o.end !== null));
+  });
+  assert.deepEqual(found, []);
+});
+
+test("example: a credential change waits for a session that is being created", async () => {
+  const found = await example(["S1-strict"], async (w, pacer) => {
+    await launchUnderWay(w, pacer);
+    w.run({ t: "credSave" }, 1);
+    const op = lastOp(w);
+    await waitsFor(w, pacer, CREATE_ANSWER, () => op.end !== null);
+  });
+  assert.deepEqual(found, []);
+});
 
 /** A session in use, then a connection change whose revocation hangs, then a credential save. */
 async function credentialsDuringConnectionChange(w: World, pacer: ManualPacer): Promise<void> {
@@ -323,42 +291,23 @@ async function credentialsDuringConnectionChange(w: World, pacer: ManualPacer): 
   await waitUntil(w, () => pacer.waiting(REVOKE_REQUEST) > 0);
   w.run({ t: "credSave" }, 2);
   const op = lastOp(w);
-  await waitUntil(w, () => op.end !== null);
-  pacer.release(REVOKE_REQUEST);
+  await waitsFor(w, pacer, REVOKE_REQUEST, () => op.end !== null);
 }
 
-test(
-  "example: a credential change during a connection change revokes nothing and reports nothing",
-  {
-    todo:
-      "S1 (strict): launch in wsA1, hold revocations, change the connection to Infisical B, save credentials, " +
-      "let the revocations through. The save sees no connection (the change has set it aside), revokes " +
-      "nothing and answers unrevoked: 0 while the old session is still active. Same class; PR 3: changes " +
-      "take the lock exclusively, one after another.",
-  },
-  async () => {
-    const found = await example(["S1-strict"], credentialsDuringConnectionChange);
-    assert.deepEqual(
-      found.filter((v) => v.message.includes("save credentials")),
-      [],
-    );
-  },
-);
+test("example: a credential change during a connection change runs after it", async () => {
+  // Launch in wsA1, hold revocations, change the connection to Infisical B, save credentials.
+  // PR 2 found that the save revoked nothing and answered unrevoked: 0 while the old session was
+  // still active.
+  const found = await example(["S1-strict"], credentialsDuringConnectionChange);
+  assert.deepEqual(found, []);
+});
 
-test(
-  "example: a credential change during a connection change brings back the older settings",
-  {
-    todo:
-      "S2-latest: same sequence as above. The credential change applies the settings the plugin had applied " +
-      "last (Infisical A), queued after the change to B, so the plugin ends up on A while the settings say B, " +
-      "until the next settings change. Class: state read at one point used later; PR 3: a credential change " +
-      "must rebuild the connection from the settings as saved, not from the copy applied last.",
-  },
-  async () => {
-    const found = await example(["S2-latest"], credentialsDuringConnectionChange);
-    assert.deepEqual(found, []);
-  },
-);
+test("example: a credential change during a connection change keeps the settings as saved", async () => {
+  // Same sequence. PR 2 found that the credential change applied the settings applied last
+  // (Infisical A), so the plugin ended up on A while the settings said B.
+  const found = await example(["S2-latest"], credentialsDuringConnectionChange);
+  assert.deepEqual(found, []);
+});
 
 test(
   "example: a catalog refresh does not join a read that began before it was asked for",
