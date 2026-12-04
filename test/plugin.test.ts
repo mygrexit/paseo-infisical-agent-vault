@@ -1090,3 +1090,26 @@ test("review 3: a session Infisical still accepts is revoked although the plugin
   await stop();
   assert.equal(mock.activeSessions().length, 0, "revoked at stop");
 });
+
+test("review 3: a stop held up past its time still revokes once the starts under way end", async () => {
+  const { h, stop } = start(
+    { defaultServices: ["test-b"] },
+    {
+      timeLimit: (ms: number, purpose: string) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), purpose === "stop" ? 200 : ms);
+        return { signal: controller.signal, clear: () => clearTimeout(timer) };
+      },
+    },
+  );
+  await settle();
+  await h.rpc("agent-vault.catalog", { refresh: false });
+  mock.delays = { "/api/v1/agent-vault/sessions": 400 };
+  const launch = h.runHook("agent.open.before", { request: openRequest() });
+  await settle(50);
+  await stop();
+  mock.delays = {};
+  assert.ok(await launch);
+  await settle(200);
+  assert.equal(mock.activeSessions().length, 0, "revoked once the start ended");
+});

@@ -713,7 +713,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     const stopping = lock.exclusive(async () => {
       connection = null;
       leftovers.clear();
-      return manager.revokeAll("the plugin stopped", limit.signal);
+      // Its own time from when it can run: when launches held it up past the stop's time and the
+      // process still runs, the revocations still get their chance.
+      return manager.revokeAll("the plugin stopped", limit.signal.aborted ? timeoutSignal(STOP_BUDGET_MS) : limit.signal);
     });
     const r = await untilAborted(stopping, limit.signal, "timeout").catch(() => null);
     limit.clear();
