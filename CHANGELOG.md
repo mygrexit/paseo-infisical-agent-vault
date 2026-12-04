@@ -45,6 +45,8 @@
 - Secrets are removed from error messages before they are shortened
 - `npm run smoke` refuses a plain-http Infisical URL other than localhost, like the plugin
 - Credential saves and deletes run one at a time
+- `docs/invariants.md` lists the invariants the tests check; the typecheck catches unchecked array and record
+  access
 
 ## 1.0.1
 
