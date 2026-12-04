@@ -13,6 +13,7 @@ import {
   WORKSPACES,
   World,
   describeEvent,
+  finalRounds,
   lastOp,
   runScheduled,
   settleManual,
@@ -34,7 +35,15 @@ import {
  * can end at another point and change the interleaving.
  *
  * All invariants are checked in full, including the parts PR 2 found the code did not keep yet
- * (S1-strict, S2-latest, S3-asked); the examples at the end are the smallest cases it found.
+ * (S1-strict, S2-latest, S3-asked); the examples further down are the smallest cases it found.
+ *
+ * Since the review of PR 3 the events also include launches and stops that run out of time,
+ * answers of Infisical that get lost after the request went through, and the clock moving on (6
+ * minutes or 13 hours); after each run come the leftover and renewal rounds (S1-lost, S5-renew),
+ * and every revocation is checked against S1-over. One narrowing: a stop that ran out of time is
+ * not held to S1-known and S1-strict (Paseo ends the plugin then, and the next start's check for
+ * leftovers revokes what is left); instead it must say so in the log (S1-stop). S1 itself, once
+ * everything has settled, still applies to it.
  */
 
 const params = {
@@ -83,6 +92,8 @@ const eventArb: fc.Arbitrary<ModelEvent> = fc.oneof(
       t: fc.constant("launch" as const),
       kind: fc.constantFrom("agent" as const, "terminal" as const, "command" as const),
       ws: workspaceArb,
+      // Some launches run out of time somewhere along the way.
+      short: fc.oneof({ weight: 5, arbitrary: fc.constant(false) }, { weight: 1, arbitrary: fc.constant(true) }),
     }),
   },
   { weight: 2, arbitrary: fc.record({ t: fc.constant("revoke" as const), project: fc.constantFrom(...PROJECTS) }) },
@@ -134,10 +145,20 @@ const eventArb: fc.Arbitrary<ModelEvent> = fc.oneof(
       t: fc.constant("glitch" as const),
       mock: fc.constantFrom("A" as const, "B" as const),
       n: fc.integer({ min: 1, max: 3 }),
+      // The request goes through, the answer is lost: a session may exist that the plugin does not know.
+      lost: fc.boolean(),
     }),
   },
   { weight: 1, arbitrary: fc.record({ t: fc.constant("status" as const), project: fc.constantFrom(...PROJECTS) }) },
-  { weight: 1, arbitrary: fc.constant({ t: "stop" as const }) },
+  // Six minutes make the checks for leftovers due; 13 hours put sessions past half their lifetime.
+  { weight: 1, arbitrary: fc.record({ t: fc.constant("time" as const), minutes: fc.constantFrom(6, 13 * 60) }) },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      t: fc.constant("stop" as const),
+      short: fc.oneof({ weight: 2, arbitrary: fc.constant(false) }, { weight: 1, arbitrary: fc.constant(true) }),
+    }),
+  },
 );
 
 const eventsArb = fc.array(eventArb, { minLength: 1, maxLength: 24, size: "max" });
@@ -163,7 +184,7 @@ async function property(which: Set<Invariant>, options: Partial<fc.Parameters<un
   );
 }
 
-test("session model: S1, S2, S3, S4 and S6 hold in full over random event sequences", async () => {
+test("session model: S1, S2, S3, S4, S5-renew and S6 hold in full over random event sequences", async () => {
   await property(new Set(ALL_INVARIANTS));
 });
 
@@ -178,8 +199,9 @@ const EXAMPLE_CONFIG: ModelConfig = {
 };
 
 /**
- * Starts the plugin, runs `steps`, lets everything settle, launches once more in prj-a and
- * returns what the checks found for `which`. Gates open at once unless a step holds them.
+ * Starts the plugin, runs `steps`, lets everything settle, runs the final rounds (a launch per
+ * project; with S1-lost or S5-renew also the leftover and renewal rounds) and returns what the
+ * checks found for `which`. Gates open at once unless a step holds them.
  */
 async function example(
   which: Invariant[],
@@ -192,13 +214,9 @@ async function example(
     await settleManual(w);
     await steps(w, pacer);
     await settleManual(w);
-    const from = w.launches.length;
-    if (!w.stopped) {
-      w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 99);
-      await settleManual(w);
-    }
     const set = new Set(which);
-    const found = [...w.check(set), ...(set.has("S2-latest") ? w.checkLatest(w.launches.slice(from)) : [])];
+    const found = w.stopped ? [] : await finalRounds(w, () => settleManual(w), set);
+    found.push(...w.check(set));
     if (!w.stopped) {
       w.run({ t: "stop" }, 100);
       await settleManual(w);
@@ -368,3 +386,129 @@ test(
     assert.deepEqual(found, []);
   },
 );
+
+/*
+ * Cases from the review of PR 3. Each failed before its fix.
+ */
+
+const CREATE_REQUEST = /^-> .* create session/;
+const LIST_SESSIONS_ANSWER = /^<- .* list sessions/;
+const LOOKUP_A2 = /^-> workspace lookup of wsA2/;
+const LAUNCH_BUDGET = /^budget of launch/;
+const STOP_BUDGET = /^budget of the stop/;
+
+test("example: a launch that runs out of time during its workspace lookup does not stop renewals", async () => {
+  // Launch in wsA1; svc-mail joins bundle core and the panel refreshes, so prj-a's session should
+  // be renewed; a launch in wsA2 runs out of time while its workspace is looked up. Before the
+  // fix, that launch went on, marked a renewal as under way and failed to start it: prj-a never
+  // renewed again.
+  const found = await example(["S5-renew", "S1-over"], async (w, pacer) => {
+    w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 0);
+    await settleManual(w);
+    w.run({ t: "catalog", service: "svc-mail", bundle: "core", refresh: true }, 1);
+    await settleManual(w);
+    pacer.hold(LOOKUP_A2);
+    pacer.hold(LAUNCH_BUDGET);
+    w.run({ t: "launch", kind: "agent", ws: "wsA2", short: true }, 2);
+    await waitUntil(w, () => pacer.waiting(LOOKUP_A2) > 0 && pacer.waiting(LAUNCH_BUDGET) > 0);
+    pacer.release(LAUNCH_BUDGET);
+    await waitUntil(w, () => w.launches.at(-1)!.end !== null);
+    pacer.release(LOOKUP_A2);
+  });
+  assert.deepEqual(found, []);
+});
+
+test("example: a session request without an answer while leftovers are listed is looked for later", async () => {
+  // A credential save makes a new client, whose check for leftovers lists the sessions (answer
+  // held); meanwhile a launch's session request goes through but its answer is lost. Before the
+  // fix, the check, whose list was read before that session existed, ended the follow-up.
+  const found = await example(["S1-lost"], async (w, pacer) => {
+    pacer.hold(LIST_SESSIONS_ANSWER);
+    w.run({ t: "credSave" }, 0);
+    await waitUntil(w, () => pacer.waiting(LIST_SESSIONS_ANSWER) > 0);
+    pacer.hold(CREATE_REQUEST);
+    w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 1);
+    await waitUntil(w, () => pacer.waiting(CREATE_REQUEST) > 0);
+    w.run({ t: "glitch", mock: "A", n: 1, lost: true }, 2);
+    pacer.release(CREATE_REQUEST);
+    await waitUntil(w, () => w.launches.at(-1)!.end !== null);
+    pacer.release(LIST_SESSIONS_ANSWER);
+  });
+  assert.deepEqual(found, []);
+});
+
+test("example: a session request without an answer is looked for after a connection change", async () => {
+  // A launch's session request goes through, its answer is lost; then the connection changes to
+  // Infisical B. Before the fix, the check for the new connection replaced the one for the old.
+  const found = await example(["S1-lost"], async (w, pacer) => {
+    pacer.hold(CREATE_REQUEST);
+    w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 0);
+    await waitUntil(w, () => pacer.waiting(CREATE_REQUEST) > 0);
+    w.run({ t: "glitch", mock: "A", n: 1, lost: true }, 1);
+    pacer.release(CREATE_REQUEST);
+    await settleManual(w);
+    w.run({ t: "connection", to: "B", pick: 0 }, 2);
+  });
+  assert.deepEqual(found, []);
+});
+
+test("example: an assignment changed and changed back does not revoke a session that fits", async () => {
+  // A session of prj-a is being created (answer held); prj-a's assignment changes and changes
+  // back. Before the fix, the revocation for the first change ran in prj-a's turn with that
+  // change's settings, after the change back, and revoked the session that fits.
+  const found = await example(["S1-over", "S1", "S2", "S3"], async (w, pacer) => {
+    await launchUnderWay(w, pacer);
+    w.run({ t: "assign", project: "prj-a", entries: ["svc-git"] }, 1);
+    await w.quiet();
+    w.run({ t: "assign", project: "prj-a", entries: ["bundle:core"] }, 2);
+    await w.quiet();
+    pacer.release(CREATE_ANSWER);
+  });
+  assert.deepEqual(found, []);
+});
+
+test("example: a stop that runs out of time says so", async () => {
+  // A session is being created (answer held) when the plugin stops; the stop's time runs out
+  // first. Paseo ends the plugin then; the log must say that sessions may stay active.
+  const found = await example(["S1-stop", "S1"], async (w, pacer) => {
+    await launchUnderWay(w, pacer);
+    pacer.hold(STOP_BUDGET);
+    w.run({ t: "stop", short: true }, 1);
+    const op = lastOp(w);
+    await waitUntil(w, () => pacer.waiting(STOP_BUDGET) > 0);
+    pacer.release(STOP_BUDGET);
+    await waitUntil(w, () => op.end !== null);
+    pacer.release(CREATE_ANSWER);
+  });
+  assert.deepEqual(found, []);
+});
+
+test("example: a panel revoke does not hold up launches in other projects", async () => {
+  // prj-b has a session; prj-a's session request hangs at Infisical; prj-a and prj-c are revoked
+  // from the panel. A launch in prj-b must not wait for any of that.
+  const pacer = new ManualPacer();
+  const w = new World(mocks, pacer, EXAMPLE_CONFIG);
+  try {
+    w.start();
+    await settleManual(w);
+    w.run({ t: "launch", kind: "agent", ws: "wsB1" }, 0);
+    await settleManual(w);
+    await launchUnderWay(w, pacer);
+    w.run({ t: "revoke", project: "prj-a" }, 2);
+    w.run({ t: "revoke", project: "prj-c" }, 3);
+    w.run({ t: "launch", kind: "agent", ws: "wsB1" }, 4);
+    const launch = w.launches.at(-1)!;
+    await w.quiet();
+    await new Promise((r) => setTimeout(r, 100));
+    await w.quiet();
+    assert.notEqual(launch.end, null, "the launch in prj-b waited for prj-a");
+    assert.ok(launch.env?.AGENT_VAULT_PROXY, "and got its session");
+    pacer.release(CREATE_ANSWER);
+    await settleManual(w);
+    assert.deepEqual(w.check(new Set(ALL_INVARIANTS)), []);
+    w.run({ t: "stop" }, 5);
+    await settleManual(w);
+  } finally {
+    w.dispose();
+  }
+});

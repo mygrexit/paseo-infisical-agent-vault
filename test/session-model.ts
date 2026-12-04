@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type fc from "fast-check";
-import { createPlugin } from "../server/plugin";
+import { createPlugin, type TimeLimit } from "../server/plugin";
 import { forgetRefusedLogins, InfisicalClient } from "../server/infisical";
 import { buildEnv } from "../server/env";
 import { expandEntries } from "../shared/assignment";
@@ -25,6 +25,17 @@ import { createHarness, openRequest } from "./harness";
  * - S6: Tokens, access tokens and client secrets never appear in logs, errors, RPC answers or the
  *   settings.
  *
+ * And, from the review of PR 3:
+ * - S1-lost: a session Infisical created although its answer never reached the plugin is revoked
+ *   once the checks for leftovers had their turn (unless the plugin said it may stay active).
+ * - S1-over: a session is not revoked while it fits the assignment and nothing else ends it.
+ * - S5-renew: a session past half its lifetime is renewed (or the panel says why not); a launch
+ *   that ran out of time mid-way never stops its project from renewing.
+ *
+ * The plugin runs on the model's clock (`time` events move it and run the plugin's upkeep), with
+ * time limits the model decides: a launch or stop marked short runs out of time when the pacer
+ * opens its gate. Workspace lookups pass a gate too, so a launch can run out of time during one.
+ *
  * Every request the plugin sends to Infisical passes two gates: one before the mock sees it and
  * one before the plugin sees the answer. A pacer decides when a gate opens: in the random tests
  * it is fast-check's scheduler, so the order of requests, answers and events is random but follows
@@ -40,7 +51,7 @@ export type ConnName = "A" | "B" | "A-other";
 export type MockName = "A" | "B";
 
 export type ModelEvent =
-  | { t: "launch"; kind: "agent" | "terminal" | "command"; ws: string }
+  | { t: "launch"; kind: "agent" | "terminal" | "command"; ws: string; short?: boolean }
   | { t: "revoke"; project: string }
   | { t: "assign"; project: string; entries: string[] }
   | { t: "proxy"; pick: number; caFile: number; git: boolean; general: boolean }
@@ -50,9 +61,10 @@ export type ModelEvent =
   | { t: "catalog"; service: string; bundle: string; refresh: boolean }
   | { t: "untrusted"; ws: string }
   | { t: "trust"; ws: string }
-  | { t: "glitch"; mock: MockName; n: number }
+  | { t: "glitch"; mock: MockName; n: number; lost?: boolean }
   | { t: "status"; project: string }
-  | { t: "stop" };
+  | { t: "time"; minutes: number }
+  | { t: "stop"; short?: boolean };
 
 export interface ModelConfig {
   onFailure: "start-without" | "block";
@@ -79,6 +91,10 @@ export interface Pacer {
  * - S1-handout: no launch that starts after the operation completed gets one of those sessions.
  * - S2-latest: once everything has settled, a launch gets the settings as last saved (not part of
  *   S2 as written, which asks only for one consistent snapshot, possibly an old one).
+ * - S1-stop: a stop that ran out of time is excused from S1-known and S1-strict (Paseo ends the
+ *   plugin then; the next start's check for leftovers revokes what is left), but must say so in
+ *   the log when sessions it should end are still active.
+ * - S1-lost, S1-over, S5-renew: see the top of this file.
  * - S3: checked against the catalog the refresh returned.
  * - S3-asked: checked against the catalog as it was when the refresh was asked for.
  */
@@ -87,11 +103,15 @@ export type Invariant =
   | "S1-known"
   | "S1-strict"
   | "S1-handout"
+  | "S1-stop"
+  | "S1-lost"
+  | "S1-over"
   | "S2"
   | "S2-latest"
   | "S3"
   | "S3-asked"
   | "S4"
+  | "S5-renew"
   | "S6";
 
 export const ALL_INVARIANTS: Invariant[] = [
@@ -99,11 +119,15 @@ export const ALL_INVARIANTS: Invariant[] = [
   "S1-known",
   "S1-strict",
   "S1-handout",
+  "S1-stop",
+  "S1-lost",
+  "S1-over",
   "S2",
   "S2-latest",
   "S3",
   "S3-asked",
   "S4",
+  "S5-renew",
   "S6",
 ];
 
@@ -161,7 +185,7 @@ function connectionKey(s: Settings): string {
 export function describeEvent(e: ModelEvent): string {
   switch (e.t) {
     case "launch":
-      return `${e.kind} launch in ${e.ws}`;
+      return `${e.kind} launch in ${e.ws}${e.short ? " (runs out of time when the pacer says)" : ""}`;
     case "revoke":
       return `panel revoke of ${e.project}`;
     case "assign":
@@ -181,11 +205,15 @@ export function describeEvent(e: ModelEvent): string {
     case "trust":
       return `trust ${e.ws}`;
     case "glitch":
-      return `next ${e.n} request(s) to Infisical ${e.mock} fail with 503`;
+      return e.lost
+        ? `next ${e.n} answer(s) of Infisical ${e.mock} lost (503 after the request went through)`
+        : `next ${e.n} request(s) to Infisical ${e.mock} fail with 503`;
     case "status":
       return `status of ${e.project}`;
+    case "time":
+      return `${e.minutes} minutes pass`;
     case "stop":
-      return "stop the plugin";
+      return `stop the plugin${e.short ? " (runs out of time when the pacer says)" : ""}`;
   }
 }
 
@@ -201,8 +229,14 @@ interface SessionRec {
   asked: number;
   /** When Infisical created it. */
   created: number;
-  /** When the plugin got the answer. */
+  /** When the plugin got the answer; null when the answer was lost. */
   delivered: number | null;
+  /** Infisical created it, but the plugin got an error instead of the answer. */
+  lost: boolean;
+  /** Expiry on the model's clock, in milliseconds. */
+  expiresAt: number | null;
+  /** When the plugin first asked to revoke it. */
+  revokeAsked: number | null;
   /** When Infisical confirmed the revocation. */
   revoked: number | null;
   /** When a revocation was refused or failed, if ever. */
@@ -213,6 +247,8 @@ interface ApiRec {
   k: number;
   settings: Settings;
   mock: MockName;
+  /** When the plugin made it. */
+  made: number;
   /** When the plugin first used this connection. */
   firstUse: number | null;
   /** When the plugin replaced it. */
@@ -229,6 +265,8 @@ interface LaunchRec {
   end: number | null;
   env: Record<string, string> | null;
   error: string | null;
+  /** It runs out of time when the pacer opens its gate. */
+  short: boolean;
 }
 
 /**
@@ -250,6 +288,9 @@ interface OpRec {
   scope: (s: SessionRec) => boolean;
   /** False when the operation itself failed, or changed nothing (deleting absent credentials). */
   counts: boolean;
+  /** A stop marked short: when its time limit passed. */
+  short?: boolean;
+  budgetPassed?: number;
 }
 
 interface RefreshRec {
@@ -265,6 +306,8 @@ interface CatalogEntry {
   hostPattern: string;
   bundles: string[];
 }
+
+const OUTAGE = JSON.stringify({ statusCode: 503, message: "mock outage", error: "Internal" });
 
 const BUSY_RESOURCES = new Set(["FSReqPromise", "FSReqCallback", "CloseReq", "GetAddrInfoReqWrap"]);
 
@@ -282,8 +325,19 @@ export class World {
   readonly catalogs: Array<{ tick: number; services: CatalogEntry[] }> = [];
   readonly untrustedSpans = new Map<string, Array<{ from: number; to: number | null }>>();
   readonly pending = new Set<Promise<unknown>>();
+  /** When a service list reached the plugin. */
+  readonly catalogReads: number[] = [];
+  /** The model's clock, in milliseconds, and when it moved. */
+  clock = Date.now();
+  readonly clockLog: Array<{ tick: number; clock: number }> = [];
   stopped = false;
   private time = 0;
+  /** The plugin's periodic upkeep, run by `time` events. */
+  private upkeep: (() => void) | null = null;
+  /** The launch whose hook is being called, for its time limit. */
+  private launching: LaunchRec | null = null;
+  private stopOp: OpRec | null = null;
+  private readonly lost: Record<MockName, number> = { A: 0, B: 0 };
   private inflight = 0;
   private idleWaiters: Array<() => void> = [];
   private readonly glitches: Record<MockName, number> = { A: 0, B: 0 };
@@ -303,6 +357,7 @@ export class World {
       m.calls = [];
       m.delays = {};
       m.failAll = null;
+      m.now = () => this.clock;
     }
     for (const [name, bundles] of Object.entries(INITIAL_BUNDLES)) this.bundles.set(name, new Set(bundles));
     this.publishCatalog();
@@ -320,6 +375,18 @@ export class World {
       if (CREATED_WS.includes(id)) continue;
       this.h.workspaces.set(id, { id, projectId, projectDisplayName: projectId.toUpperCase() });
     }
+    // Workspace lookups pass a gate, so a launch can run out of time during one.
+    const ref = this.h.paseo.workspaces.ref;
+    this.h.paseo.workspaces.ref = (id: string) => {
+      const r = ref(id);
+      return {
+        ...r,
+        refresh: async () => {
+          await this.pacer.gate(`-> workspace lookup of ${id}`);
+          return r.refresh();
+        },
+      };
+    };
     this.setSettings({
       ...this.connectionSettings(config.conn),
       proxyUrl: PROXIES[mockOf(config.conn)][0],
@@ -348,7 +415,56 @@ export class World {
         throw new Error("no CA fetch in the model");
       },
       createApi: (s) => this.createApi(s),
+      now: () => this.clock,
+      timeLimit: (_ms, purpose) => this.timeLimit(purpose),
+      every: (_ms, upkeep) => {
+        this.upkeep = upkeep;
+        return () => {
+          if (this.upkeep === upkeep) this.upkeep = null;
+        };
+      },
     });
+  }
+
+  /** A time limit that passes only when the pacer opens its gate, for launches and stops marked short. */
+  private timeLimit(purpose: "start" | "stop"): TimeLimit {
+    const controller = new AbortController();
+    const launch = purpose === "start" ? this.launching : null;
+    if (purpose === "start") this.launching = null;
+    const op = purpose === "stop" ? this.stopOp : null;
+    const label = launch?.short ? `budget of launch #${launch.n} passes` : op?.short ? "budget of the stop passes" : null;
+    if (label) {
+      void this.pacer.gate(label).then(() => {
+        if (op) op.budgetPassed ??= this.tick();
+        controller.abort();
+      });
+    }
+    return { signal: controller.signal, clear: () => undefined };
+  }
+
+  /** Moves the clock and runs the plugin's upkeep, as its timer would. */
+  advance(minutes: number): void {
+    this.clock += minutes * 60_000;
+    this.clockLog.push({ tick: this.tick(), clock: this.clock });
+    this.upkeep?.();
+  }
+
+  /** From now on Infisical answers every request. */
+  calm(): void {
+    this.glitches.A = this.glitches.B = 0;
+    this.lost.A = this.lost.B = 0;
+  }
+
+  /** When the session expired on the model's clock, if it did. */
+  private expiredAt(s: SessionRec): number | null {
+    if (s.expiresAt === null) return null;
+    return this.clockLog.find((c) => c.clock >= s.expiresAt!)?.tick ?? null;
+  }
+
+  /** The session was revoked or had expired by `tick`. */
+  private endedBy(s: SessionRec, tick: number): boolean {
+    const expired = this.expiredAt(s);
+    return (s.revoked !== null && s.revoked <= tick) || (expired !== null && expired <= tick);
   }
 
   dispose(): void {
@@ -383,7 +499,7 @@ export class World {
   private createApi(s: Settings): InfisicalClient {
     const k = this.apis.length;
     const mock: MockName = s.infisicalUrl === this.mocks.B.url ? "B" : "A";
-    const rec: ApiRec = { k, settings: s, mock, firstUse: null, retired: null };
+    const rec: ApiRec = { k, settings: s, mock, made: this.tick(), firstUse: null, retired: null };
     this.apis.push(rec);
     // A new connection is a connection change: every session of the ones before it must end. The
     // change began when the plugin retired the connection before it.
@@ -436,28 +552,40 @@ export class World {
             : "list sessions";
     const target = revokeMatch ? this.sessions.find((x) => x.id === decodeURIComponent(revokeMatch[1])) : undefined;
     const label = `conn #${api.k} (${api.mock}) ${kind}${target ? ` of session #${target.n}` : ""}`;
+    if (target) target.revokeAsked ??= asked;
     await this.pacer.gate(`-> ${label}`);
     let status: number;
     let text: string;
+    let lostAnswer = false;
     if (this.glitches[api.mock] > 0) {
       this.glitches[api.mock]--;
       status = 503;
-      text = JSON.stringify({ statusCode: 503, message: "mock outage", error: "Internal" });
+      text = OUTAGE;
     } else {
       this.inflight++;
       try {
         const response = await fetch(input, init);
         status = response.status;
         text = await response.text();
+      } catch (error) {
+        // Given up by the plugin (its time ran out) or not sent.
+        if (target) target.revokeFailed.push(this.tick());
+        throw error;
       } finally {
         this.inflight--;
         if (this.inflight === 0) for (const w of this.idleWaiters.splice(0)) w();
+      }
+      if (this.lost[api.mock] > 0) {
+        this.lost[api.mock]--;
+        lostAnswer = true;
       }
     }
     const at = this.tick();
     let made: SessionRec | undefined;
     if (kind === "create session" && status === 200) {
-      const body = JSON.parse(text) as { session: { id: string; token: string; services: Array<{ name: string }> } };
+      const body = JSON.parse(text) as {
+        session: { id: string; token: string; services: Array<{ name: string }>; expiresAt: string | null };
+      };
       const sent = JSON.parse(String(init.body)) as { metadata: Record<string, string> };
       made = {
         n: this.sessions.length + 1,
@@ -470,6 +598,9 @@ export class World {
         asked,
         created: at,
         delivered: null,
+        lost: lostAnswer,
+        expiresAt: body.session.expiresAt ? Date.parse(body.session.expiresAt) : null,
+        revokeAsked: null,
         revoked: null,
         revokeFailed: [],
       };
@@ -479,8 +610,13 @@ export class World {
       if (status === 200) target.revoked ??= at;
       else target.revokeFailed.push(at);
     }
+    if (lostAnswer) {
+      await this.pacer.gate(`<- ${label}: ${status}, lost (503)`);
+      return new Response(OUTAGE, { status: 503, headers: { "content-type": "application/json" } });
+    }
     await this.pacer.gate(`<- ${label}: ${status}`);
     if (made) made.delivered = this.tick();
+    if (kind === "list services" && status === 200) this.catalogReads.push(this.tick());
     return new Response(text, { status, headers: { "content-type": "application/json" } });
   }
 
@@ -524,7 +660,7 @@ export class World {
     const tag = `event ${index + 1} (${describeEvent(e)})`;
     switch (e.t) {
       case "launch":
-        return this.launch(e.kind, e.ws, index);
+        return this.launch(e.kind, e.ws, index, e.short ?? false);
       case "revoke": {
         const op = this.op(tag, "revoke", (x) => x.project === e.project && x.asked < op.start);
         this.track(
@@ -626,7 +762,11 @@ export class World {
         return;
       }
       case "glitch":
-        this.glitches[e.mock] += e.n;
+        if (e.lost) this.lost[e.mock] += e.n;
+        else this.glitches[e.mock] += e.n;
+        return;
+      case "time":
+        this.advance(e.minutes);
         return;
       case "status":
         this.track(
@@ -640,7 +780,11 @@ export class World {
         if (this.stopped || !this.stopPlugin) return;
         this.stopped = true;
         const op = this.op(tag, "stop", (x) => x.asked < (op.end ?? Infinity));
-        this.track(this.stopPlugin().finally(() => (op.end = this.tick())));
+        op.short = e.short ?? false;
+        this.stopOp = op;
+        const stopping = this.stopPlugin();
+        this.stopOp = null;
+        this.track(stopping.finally(() => (op.end = this.tick())));
         return;
       }
     }
@@ -652,7 +796,7 @@ export class World {
     return op;
   }
 
-  private launch(kind: "agent" | "terminal" | "command", ws: string, index: number): void {
+  private launch(kind: "agent" | "terminal" | "command", ws: string, index: number, short: boolean): void {
     const n = this.launches.length + 1;
     const rec: LaunchRec = {
       n,
@@ -664,6 +808,7 @@ export class World {
       end: null,
       env: null,
       error: null,
+      short,
     };
     this.launches.push(rec);
     const [hook, request] =
@@ -675,9 +820,12 @@ export class World {
               { workspaceId: ws, cwd: "/", source: "client", name: null, command: null, args: [], input: null, env: {} },
             ]
           : ["command.run.before", { workspaceId: ws, cwd: "/", purpose: "setup", command: "true", env: {} }];
+    // The hook asks for its time limit before its first wait.
+    this.launching = rec;
+    const running = this.h.runHook(hook as string, { request });
+    this.launching = null;
     this.track(
-      this.h
-        .runHook(hook as string, { request })
+      running
         .then((out: { env?: Record<string, string> } | undefined) => {
           rec.env = out?.env ?? null;
         })
@@ -721,13 +869,25 @@ export class World {
     for (const op of ops) {
       if (!op.counts || op.end === null) continue;
       const end = op.end;
-      const scoped = this.sessions.filter((s) => op.scope(s) && s.asked < end);
+      // Sessions whose answer was lost are unknown to the plugin; S1-lost covers them.
+      const scoped = this.sessions.filter((s) => op.scope(s) && s.asked < end && !s.lost);
+      // A stop that ran out of time: Paseo ends the plugin then.
+      const outOfTime = op.kind === "stop" && op.budgetPassed !== undefined && op.budgetPassed <= end;
       for (const s of scoped) {
         const excused = reported && failedBefore(s, Infinity);
-        if (which.has("S1") && s.revoked === null && !excused) {
+        if (which.has("S1") && !this.endedBy(s, Infinity) && !excused) {
           out.push({ inv: "S1", message: `session #${s.n} (${s.project}) is still active after ${op.label}` });
         }
-        if ((s.revoked === null || s.revoked > end) && !(reported && failedBefore(s, end))) {
+        if (outOfTime) {
+          if (which.has("S1-stop") && !this.endedBy(s, end) && !(reported && failedBefore(s, end))) {
+            if (!this.logs.some((l) => /stop ran out of time/.test(l))) {
+              out.push({
+                inv: "S1-stop",
+                message: `session #${s.n} (${s.project}) was still active when ${op.label} ran out of time, and the log does not say so`,
+              });
+            }
+          }
+        } else if (!this.endedBy(s, end) && !(reported && failedBefore(s, end))) {
           const when = s.created > end ? "created only after it completed" : "not yet revoked when it completed";
           const known = s.delivered !== null && s.delivered < op.start && s.asked < op.start;
           // Another such operation was still running when this one began.
@@ -759,6 +919,113 @@ export class World {
           }
         }
       }
+    }
+    return out;
+  }
+
+  /** S1-lost: run once the checks for leftovers had their turn (see `leftoverRounds`). */
+  checkLost(): Violation[] {
+    // The plugin may say that sessions of a replaced connection may stay active until they expire.
+    if (this.logs.some((l) => /may stay active until they expire/.test(l))) return [];
+    return this.sessions
+      .filter((s) => s.lost && !this.endedBy(s, Infinity))
+      .map((s) => ({
+        inv: "S1-lost" as const,
+        message: `session #${s.n} (${s.project}, conn #${s.conn}), created although its answer was lost, is still active after the checks for leftovers`,
+      }));
+  }
+
+  /**
+   * S1-over: a session the plugin revoked must not have fitted the assignment all along. Excused
+   * when an operation that ends it (panel revoke of its project, credential change, stop) began
+   * before the revocation, when settings for another connection were saved, when the catalog changed or was read
+   * between its request and the revocation (a service may have left it), or when some settings
+   * saved from the time the plugin got it until the revocation make its assignment reach other
+   * services with some catalog.
+   */
+  checkOver(): Violation[] {
+    const out: Violation[] = [];
+    for (const s of this.sessions) {
+      if (s.lost || s.revokeAsked === null) continue;
+      const at = s.revokeAsked;
+      const byOp = this.ops.some(
+        (o) =>
+          o.start <= at &&
+          (o.kind === "revoke" ? o.label.includes(`panel revoke of ${s.project}`) : o.kind !== "connection"),
+      );
+      // Settings for another connection saved meanwhile: its change revokes everything.
+      const api = this.apis[s.conn];
+      const moved = this.history.some(
+        (h) => h.tick > api.made && h.tick <= at && connectionKey(h.values) !== connectionKey(api.settings),
+      );
+      if (byOp || moved) continue;
+      const span = (t: number) => t > s.asked && t <= at;
+      if (this.catalogs.some((c) => span(c.tick)) || this.catalogReads.some(span)) continue;
+      const from = this.historyAt(s.delivered ?? s.created);
+      const versions = this.history.slice(from).filter((h, i) => i === 0 || h.tick <= at);
+      const catalogs = this.catalogs.filter((c) => c.tick <= at).map((c) => c.services);
+      const wanted = [...s.services].sort().join(",");
+      const fitsAll = versions.every((v) =>
+        catalogs.every(
+          (c) => [...expandEntries(assignedServices(v.values, s.project), c).services].sort().join(",") === wanted,
+        ),
+      );
+      if (fitsAll) {
+        out.push({
+          inv: "S1-over",
+          message: `session #${s.n} (${s.project} [${s.services.join(", ")}]) was revoked at ${at} although it fitted the assignment all along`,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Launches in each project of `PROBE_WS`, one after another. */
+  async probe(settle: () => Promise<void>): Promise<LaunchRec[]> {
+    const out: LaunchRec[] = [];
+    for (const ws of PROBE_WS) {
+      this.run({ t: "launch", kind: "agent", ws }, 1000);
+      out.push(this.launches.at(-1)!);
+      await settle();
+    }
+    return out;
+  }
+
+  /** Twice: 6 minutes pass, so the checks for leftovers are due, and everything settles. */
+  async leftoverRounds(settle: () => Promise<void>): Promise<void> {
+    for (let i = 0; i < 2; i++) {
+      this.advance(6);
+      await settle();
+    }
+  }
+
+  /**
+   * S5-renew: 13 hours pass (past half of a 24-hour session), one launch per project starts the
+   * renewal, a second one must get a new session, unless the panel shows why it failed.
+   */
+  async renewalRound(settle: () => Promise<void>): Promise<Violation[]> {
+    this.advance(13 * 60);
+    const jump = this.tick();
+    const jumpClock = this.clock;
+    await settle();
+    const first = await this.probe(settle);
+    const second = await this.probe(settle);
+    const out: Violation[] = [];
+    for (let i = 0; i < first.length; i++) {
+      const old = first[i].env ? this.sessionByToken(this.tokenOf(first[i].env!) ?? "") : undefined;
+      if (!old || old.asked > jump) continue;
+      const next = second[i].env ? this.sessionByToken(this.tokenOf(second[i].env!) ?? "") : undefined;
+      if (next && next.asked > jump) continue;
+      const project = first[i].project;
+      const status = (await this.h.rpc("agent-vault.status", { projectId: project })) as {
+        lastError: { at: string } | null;
+      };
+      this.recordText(`status of ${project} after the renewal`, status);
+      if (status.lastError && Date.parse(status.lastError.at) >= jumpClock) continue;
+      out.push({
+        inv: "S5-renew",
+        message: `${project}: session #${old.n} is past half its lifetime, yet no renewal was tried (launch #${second[i].n} got ${next ? `session #${next.n}` : "no session"})`,
+      });
     }
     return out;
   }
@@ -929,6 +1196,7 @@ export class World {
   check(which: Set<Invariant>): Violation[] {
     return [
       ...this.checkS1(which),
+      ...(which.has("S1-over") ? this.checkOver() : []),
       ...(which.has("S2") ? this.checkS2() : []),
       ...this.checkS3(which),
       ...(which.has("S4") ? this.checkS4() : []),
@@ -1007,15 +1275,7 @@ export async function runScheduled(
     );
     await drive(s, world, () => sequence.done || sequence.faulty);
     const violations: Violation[] = [];
-    // One launch per project once all has settled.
-    if (!world.stopped) {
-      const from = world.launches.length;
-      for (const ws of PROBE_WS) {
-        world.run({ t: "launch", kind: "agent", ws }, run.length);
-        await drive(s, world, () => true);
-      }
-      if (which.has("S2-latest")) violations.push(...world.checkLatest(world.launches.slice(from)));
-    }
+    if (!world.stopped) violations.push(...(await finalRounds(world, () => drive(s, world, () => true), which)));
     violations.push(...world.check(which));
     // Stop at the end, after the other checks: the stop revokes everything.
     if (!world.stopped) {
@@ -1029,6 +1289,28 @@ export async function runScheduled(
   } finally {
     world.dispose();
   }
+}
+
+/**
+ * Once all has settled and Infisical answers again: one launch per project (S2-latest), then the
+ * checks for leftovers get their turn (S1-lost), then the renewal round (S5-renew).
+ */
+export async function finalRounds(
+  world: World,
+  settle: () => Promise<void>,
+  which: Set<Invariant>,
+): Promise<Violation[]> {
+  const out: Violation[] = [];
+  world.calm();
+  const probes = await world.probe(settle);
+  if (which.has("S2-latest")) out.push(...world.checkLatest(probes));
+  if (which.has("S1-lost") || which.has("S5-renew")) {
+    await world.leftoverRounds(settle);
+    if (which.has("S1-lost")) out.push(...world.checkLost());
+    const renew = await world.renewalRound(settle);
+    if (which.has("S5-renew")) out.push(...renew);
+  }
+  return out;
 }
 
 function dedupe(list: Violation[]): Violation[] {
