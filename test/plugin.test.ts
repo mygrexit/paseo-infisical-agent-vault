@@ -841,7 +841,7 @@ test("review 3: a start that runs out of time during its workspace lookup does n
 
 test("review 3: a session Infisical gives fewer services is reported, not fetched again at every start", async () => {
   class Short extends InfisicalClient {
-    async createSession(input: Parameters<InfisicalClient["createSession"]>[0], signal?: AbortSignal) {
+    override async createSession(input: Parameters<InfisicalClient["createSession"]>[0], signal?: AbortSignal) {
       const created = await super.createSession(input, signal);
       return { ...created, services: created.services.filter((n) => n !== "test-a") };
     }
