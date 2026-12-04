@@ -253,7 +253,9 @@ export class InfisicalClient {
         this.loginInFlight = null;
       });
     }
-    return this.loginInFlight;
+    // Every caller waits only as long as its own signal allows: a login that hangs (a credential
+    // file that does not answer) must not hold up the others for good.
+    return untilAborted(this.loginInFlight, signal);
   }
 
   private async request(
@@ -303,6 +305,33 @@ export class InfisicalClient {
       );
     }
   }
+}
+
+/** `promise`, or a timeout error once `signal` aborts. */
+function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  const timedOut = () => new InfisicalError("Infisical did not answer in time", null, null);
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(timedOut());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => undefined);
+      reject(timedOut());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 function describe(method: string, path: string): string {

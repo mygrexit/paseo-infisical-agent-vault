@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPlugin } from "../server/plugin";
+import { timeoutSignal } from "../server/signal";
 import { InfisicalClient, InfisicalError, forgetRefusedLogins } from "../server/infisical";
 import { CLIENT_ID, CLIENT_SECRET, MockInfisical, PROJECT_ID } from "./mock-infisical";
 import { createHarness, nth, openRequest, settle } from "./harness";
@@ -1265,4 +1266,19 @@ test("final review: a revocation the replaced client cannot make is handed to th
   await settle(300);
   assert.equal(mock.activeSessions().length, 0, "the current connection's check revoked it");
   await stop();
+});
+
+test("final review: a login that hangs does not hold up callers past their own time", async () => {
+  const client = new InfisicalClient({
+    baseUrl: mock.url,
+    projectId: PROJECT_ID,
+    readClientId: () => new Promise<string>(() => {}), // a credential file that never answers
+    readClientSecret: async () => CLIENT_SECRET,
+  });
+  const first = client.listServices(timeoutSignal(50));
+  const second = client.revokeSession("s-1", timeoutSignal(80));
+  const outcome = (p: Promise<unknown>) =>
+    Promise.race([p.then(() => "done", (e: Error) => e.message), settle(1000).then(() => "still waiting")]);
+  assert.equal(await outcome(first), "Infisical did not answer in time");
+  assert.equal(await outcome(second), "Infisical did not answer in time", "a caller joining the login gives up too");
 });
