@@ -4,19 +4,26 @@
 npm install
 npm run typecheck
 npm test
+npm run build:check   # builds with Paseo's own compiler; installs it once into ~/.cache/paseo-compiler
 ```
 
-Keep pull requests small, with a short, neutral description of what changed and why.
+CI runs the same checks on every pull request, repeats the timing-dependent tests, runs the random tests with a
+new seed (printed in the log as `FC_SEED`).
+
+Keep pull requests small, with a short, neutral description of what changed and why. Once a pull request is
+ready to merge, add follow-ups as a new pull request rather than pushing to it.
 
 [docs/invariants.md](docs/invariants.md) lists the invariants the tests check, each with its test, and how to
 run the random tests with other seeds.
+[docs/review.md](docs/review.md) is the prompt for an outside review and the rules that decide which findings
+are fixed before a release.
 
 ## Releasing
 
 1. Raise `version` in `package.json` (and `package-lock.json`, `npm version <x.y.z> --no-git-tag-version`) and
    add a section to `CHANGELOG.md`, in a pull request.
 2. After the merge, tag the merge commit `v<x.y.z>` and create a GitHub release from it.
-3. The tag runs `.github/workflows/publish.yml`: typecheck, tests, then `npm stage publish` through npm's trusted
+3. The tag runs `.github/workflows/publish.yml`: typecheck, tests, the build check, then `npm stage publish` through npm's trusted
    publishing (no token). A maintainer approves the staged version on npmjs.com (*Staged Packages*, 2FA); only
    then is it live.
 

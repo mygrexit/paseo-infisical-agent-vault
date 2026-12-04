@@ -27,6 +27,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run build:check
       # Staged: the version goes live only once a maintainer approves it on npmjs.com with 2FA.
       - name: Stage the version for approval unless it is already on npm
         run: |
