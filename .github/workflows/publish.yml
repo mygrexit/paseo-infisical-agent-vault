@@ -20,14 +20,19 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: Check that the tag matches the package version
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - name: Check that npm can stage (11.15 or later)
+        run: |
+          npm -v
+          node -e 'const [a, b] = require("child_process").execSync("npm -v").toString().trim().split(".").map(Number); process.exit(a > 11 || (a === 11 && b >= 15) ? 0 : 1)'
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - name: Publish unless this version is already on npm
+      # Staged: the version goes live only once a maintainer approves it on npmjs.com with 2FA.
+      - name: Stage the version for approval unless it is already on npm
         run: |
           spec="$(node -p 'const p=require("./package.json"); p.name + "@" + p.version')"
           if npm view "$spec" version >/dev/null 2>&1; then
             echo "$spec is already published"
           else
-            npm publish
+            npm stage publish
           fi
