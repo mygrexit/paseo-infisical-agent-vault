@@ -306,6 +306,12 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   // A session request without a clear answer may have created a session nobody knows the ID of;
   // a check a few minutes later revokes it, or the stop's.
   manager.onUncertainCreate = (vault) => leftovers.note(vault, "later");
+  // Revocations a replaced client can no longer make: the check of the connection in use looks.
+  // During a connection change that is the next connection's first check.
+  manager.onHandOver = (api) => {
+    const vault = connection?.vault;
+    if (vault && vault.api !== api) leftovers.note(vault, "now");
+  };
 
   /**
    * Settings changes and credential changes, one after another. A settings change reads the

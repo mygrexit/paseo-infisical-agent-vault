@@ -1228,3 +1228,41 @@ test("final review: a stop that cannot look for such a session says the next sta
   assert.equal(mock.activeSessions().length, 1);
   assert.ok(logs.some((l) => /looked for before the stop; the next start's check for leftovers revokes them/.test(l)));
 });
+
+test("final review: a revocation the replaced client cannot make is handed to the current connection's check", async () => {
+  let clock = Date.now();
+  let tick: () => void = () => {};
+  const { h, stop, logs } = start(
+    { defaultServices: ["test-b"] },
+    {
+      now: () => clock,
+      every: (_ms: number, upkeep: () => void) => {
+        tick = upkeep;
+        return () => {};
+      },
+    },
+  );
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest() });
+  // Infisical is down while the connection changes (another path to the same credentials).
+  mock.failAll = 503;
+  const copy = join(h.dir, "client-secret-copy");
+  writeFileSync(copy, readFileSync(h.settings().clientSecretFile));
+  h.setSettings({ clientSecretFile: copy });
+  await settle(300);
+  mock.failAll = null;
+  mock.expireAccessTokens(); // the replaced client's access token is no longer accepted
+  const before = logs.length;
+  for (let i = 0; i < 5; i++) {
+    tick();
+    await settle(80);
+  }
+  const lines = logs.slice(before).filter((l) => /could not revoke/.test(l));
+  assert.equal(lines.length, 1, `tried once, not at every tick: ${lines.join(" | ")}`);
+  assert.match(nth(lines, 0), /replaced Infisical connection.*check for leftovers of the connection in use/);
+  clock += 6 * 60_000;
+  tick();
+  await settle(300);
+  assert.equal(mock.activeSessions().length, 0, "the current connection's check revoked it");
+  await stop();
+});

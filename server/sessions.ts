@@ -5,7 +5,7 @@ import { describeLeftOut, entryLabel, expandEntries, isBundleEntry, MAX_SESSION_
 import { assignedServices } from "../shared/settings";
 import type { Connection, Vault } from "./connection";
 import { SerialQueue, type Lease } from "./host-lock";
-import { InfisicalError, LIST_LIMIT, type CreatedSession, type InfisicalClient } from "./infisical";
+import { CONNECTION_REPLACED, InfisicalError, LIST_LIMIT, type CreatedSession, type InfisicalClient } from "./infisical";
 
 export type VaultApi = Pick<InfisicalClient, "createSession" | "revokeSession" | "listOwnActiveSessions"> & {
   /** Called when the connection is replaced: the client then no longer logs in again. */
@@ -107,6 +107,11 @@ export class SessionManager {
    * session (no answer, a server error), so the plugin can look for it later in that vault.
    */
   onUncertainCreate: (vault: Vault) => void = () => {};
+  /**
+   * Called when queued revocations were handed over: their client was replaced and can no longer
+   * log in, so the check for leftovers of the connection in use has to find them.
+   */
+  onHandOver: (api: VaultApi) => void = () => {};
 
   constructor(
     readonly hostId: string,
@@ -491,15 +496,31 @@ export class SessionManager {
     const counted = new Set(ids ?? queued.map((s) => s.id));
     let revoked = 0;
     let failed = 0;
+    const handedOver = new Set<VaultApi>();
     for (const { id, error } of results) {
       if (!error) {
         this.revokeQueue.delete(id);
         if (counted.has(id)) revoked++;
+        continue;
+      }
+      if (counted.has(id)) failed++;
+      const session = queued.find((s) => s.id === id);
+      if (session && error instanceof InfisicalError && error.code === CONNECTION_REPLACED) {
+        // Its client was replaced and cannot log in again: trying again would fail until the
+        // session expires. It leaves the queue, so the check for leftovers of the connection in
+        // use, which lists this host's sessions, no longer counts it as known and revokes it.
+        this.revokeQueue.delete(id);
+        handedOver.add(session.api);
+        this.log(
+          "could not revoke a session of a replaced Infisical connection: its client can no longer log in. The check " +
+            "for leftovers of the connection in use revokes it if that connection uses the same Infisical, project and " +
+            "identity; otherwise it may stay active until it expires",
+        );
       } else {
-        if (counted.has(id)) failed++;
         this.log(`could not revoke a session: ${error.message}`);
       }
     }
+    for (const api of handedOver) this.onHandOver(api);
     // Sessions already revoked by an earlier flush count as revoked.
     for (const id of counted) if (!queued.some((s) => s.id === id)) revoked++;
     return { revoked, failed };
