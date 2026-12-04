@@ -261,3 +261,36 @@ test("final review: the machine identity form says which Infisical the credentia
   assert.doesNotMatch(credentialsUsedWith("https://user:pw@infisical.example"), /user|pw/);
   assert.match(credentialsUsedWith(""), /No Infisical URL saved yet\. Save it under Infisical first/);
 });
+
+test("final review: a later request without an answer does not put off the check for an earlier one", async () => {
+  const { LeftoverChecks } = await import("../server/leftovers");
+  let clock = 0;
+  const runs: number[] = [];
+  const checks = new LeftoverChecks(
+    async () => {
+      runs.push(clock);
+      return { revoked: 0, failed: 0 };
+    },
+    () => clock,
+    5 * 60_000,
+    () => {},
+    () => true,
+  );
+  const vault = {} as import("../server/connection").Vault;
+  const passes = async (minutes: number) => {
+    clock = minutes * 60_000;
+    checks.tick();
+    await new Promise((r) => setImmediate(r));
+  };
+  checks.note(vault, "later"); // due at 5 minutes
+  await passes(4);
+  checks.note(vault, "later"); // due at 9 minutes
+  await passes(5);
+  assert.deepEqual(runs, [5 * 60_000], "the first is looked for when it is due");
+  await passes(6);
+  assert.equal(runs.length, 1, "the second is too recent: Infisical may still be creating it");
+  await passes(9);
+  assert.deepEqual(runs, [5 * 60_000, 9 * 60_000], "then it is looked for too");
+  await passes(20);
+  assert.equal(runs.length, 2, "nothing left to look for");
+});

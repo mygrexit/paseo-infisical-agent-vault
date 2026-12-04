@@ -8,10 +8,10 @@ export interface LeftoverResult {
 }
 
 interface Check {
-  /** The latest note for this vault. */
-  note: number;
-  /** When the check is due next. */
-  due: number;
+  /** Notes not covered yet: note number -> when it is due. */
+  notes: Map<number, number>;
+  /** After a failed run, the next one not before then. */
+  retryAt: number;
   /** The run under way, if any. */
   running: Promise<void> | null;
 }
@@ -19,9 +19,11 @@ interface Check {
 /**
  * Checks for sessions this host may have left active in Infisical, one per vault. A check is
  * noted when a connection starts (sessions an earlier run left behind) and after each session
- * request without a clear answer (Infisical may have created the session). Notes are numbered;
- * a check clears only the notes made before its list read began, so a request without an answer
- * during a check is looked for by the next one. A vault keeps its check when its connection is
+ * request without a clear answer (Infisical may have created the session). Notes are numbered
+ * and each has its own due time; the check runs when the earliest is due, so later notes never
+ * put off an earlier one. A check clears only the notes that were due and made before its list
+ * read began, so a request without an answer during a check, or one too recent for Infisical to
+ * have finished, is looked for by the next one. A vault keeps its check when its connection is
  * replaced: its retired client, which only uses the access token it has, still looks. At stop,
  * every check still noted runs at once (`finish`), and the log says when one could not.
  */
@@ -45,14 +47,21 @@ export class LeftoverChecks {
   note(vault: Vault, when: "now" | "later"): void {
     const note = ++this.notes;
     const due = when === "now" ? this.now() : this.now() + this.retryMs;
-    const check = this.checks.get(vault);
-    if (check) {
-      check.note = note;
-      check.due = Math.max(check.due, due);
-    } else {
-      this.checks.set(vault, { note, due, running: null });
+    let check = this.checks.get(vault);
+    if (!check) {
+      check = { notes: new Map(), retryAt: 0, running: null };
+      this.checks.set(vault, check);
     }
-    if (when === "now") void this.run(vault);
+    check.notes.set(note, due);
+    if (when === "now") {
+      check.retryAt = 0;
+      void this.run(vault);
+    }
+  }
+
+  /** When the check is due next: its earliest note, not before a retry wait ends. */
+  private due(check: Check): number {
+    return Math.max(check.retryAt, Math.min(...check.notes.values()));
   }
 
   /** Runs the checks that are due. */
@@ -102,15 +111,22 @@ export class LeftoverChecks {
   /** Runs the check for `vault` when it is due; with `signal` (at stop), at once and within it. */
   private run(vault: Vault, signal?: AbortSignal): Promise<void> {
     const check = this.checks.get(vault);
-    if (!check || check.running || (!signal && this.now() < check.due)) return Promise.resolve();
-    // Notes up to here were made before the list read begins.
-    const covers = this.notes;
-    const retry = () => (check.due = this.now() + this.retryMs);
+    if (!check || check.running || (!signal && this.now() < this.due(check))) return Promise.resolve();
+    // The notes made before the list read begins and due by then; at stop, every one made.
+    const now = this.now();
+    const covers = [...check.notes].filter(([, due]) => signal || due <= now).map(([note]) => note);
+    const retry = () => {
+      check.retryAt = this.now() + this.retryMs;
+    };
     const running = this.check(vault, signal)
       .then((r) => {
         if (r.revoked > 0) this.log(`revoked ${r.revoked} session(s) left over from an earlier run`);
-        if (r.failed === 0 && check.note <= covers) this.drop(vault, check);
-        else retry();
+        if (r.failed > 0) {
+          retry();
+          return;
+        }
+        for (const note of covers) check.notes.delete(note);
+        if (check.notes.size === 0) this.drop(vault, check);
       })
       .catch((error: Error) => {
         if (!this.inUse(vault) && cannotLogIn(error)) {
