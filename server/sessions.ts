@@ -113,31 +113,24 @@ export class SessionManager {
    * for later launches. Otherwise the launch waits for its project's turn and decides then.
    * Throws `VaultUnavailableError` when there is no valid session and none can be fetched.
    *
-   * `lease` is the launch's shared hold on the host lock; work that may outlive the launch takes a
-   * lease of its own from it. When `signal` aborts before the launch's turn, it gives up.
+   * `lease` is the launch's shared hold on the host lock; it ends when the launch runs out of
+   * time. The launch's work on project state runs only under `held(lease, …)`, so once the lease
+   * has ended the launch decides and changes nothing (it gets `LeaseEndedError`). A fetch it
+   * started holds a lease of its own and ends in its turn.
    */
-  async acquire(
-    projectId: string,
-    projectName: string | null,
-    lease: Lease,
-    signal?: AbortSignal,
-  ): Promise<Granted | null> {
-    const state = this.state(projectId);
-    const quick = this.decide(state, projectId, projectName, lease);
+  async acquire(projectId: string, projectName: string | null, lease: Lease): Promise<Granted | null> {
+    const quick = held(lease, (own) => this.decide(this.state(projectId), projectId, projectName, own));
     if (quick !== "wait") return quick;
-    const own = lease.fork();
-    try {
-      return await state.queue.run(async () => {
-        if (signal?.aborted) throw new VaultUnavailableError("The start ran out of time");
+    const state = this.state(projectId);
+    return state.queue.run(() =>
+      held(lease, async (own) => {
         const turn = this.decide(state, projectId, projectName, own);
         if (turn !== "wait") return turn;
         const connection = this.usable();
         const requested = assignedServices(connection.settings, projectId);
         return { session: await this.mint(connection, state, projectId, projectName, requested), connection };
-      });
-    } finally {
-      own.release();
-    }
+      }),
+    );
   }
 
   private usable(): Connection & { vault: Vault } {
@@ -191,8 +184,9 @@ export class SessionManager {
   /** Fetches a replacement in the background, in the project's turn; the current one carries on. */
   private renew(state: ProjectState, projectId: string, projectName: string | null, lease: Lease): void {
     if (state.renewing) return;
-    state.renewing = true;
+    // The lease first: should it have ended, nothing is marked as under way.
     const own = lease.fork();
+    state.renewing = true;
     state.queue
       .run(async () => {
         const connection = this.usable();
@@ -588,6 +582,25 @@ export class SessionManager {
     }
     return state;
   }
+}
+
+/**
+ * Runs `work` with a lease of its own forked from `lease`, released once `work` is done. Throws
+ * `LeaseEndedError` before `work` starts when `lease` has ended: the one point where the work of a
+ * launch that ran out of time stops, before it decides or changes anything.
+ */
+function held<T>(lease: Lease, work: (own: Lease) => T): T {
+  const own = lease.fork();
+  let result: T;
+  try {
+    result = work(own);
+  } catch (error) {
+    own.release();
+    throw error;
+  }
+  if (result instanceof Promise) return result.finally(() => own.release()) as T;
+  own.release();
+  return result;
 }
 
 export function sameList(a: readonly string[], b: readonly string[]): boolean {

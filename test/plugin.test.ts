@@ -812,3 +812,27 @@ test("review 3: waiting for the first settings load counts toward the start's ti
   await settle(300);
   await stop();
 });
+
+test("review 3: a start that runs out of time during its workspace lookup does not stop renewals", async () => {
+  let now = Date.now();
+  mock.now = () => now;
+  const { h, stop } = start({ defaultServices: ["test-b"], sessionTtlHours: 24 }, { now: () => now, hookBudgetMs: 200 });
+  h.workspaces.set("ws-slow", { id: "ws-slow", projectId: "prj-a", projectDisplayName: "Alpha" });
+  const ref = h.paseo.workspaces.ref;
+  (h.paseo.workspaces as any).ref = (id: string) => {
+    const r = ref(id);
+    return id === "ws-slow" ? { ...r, refresh: async () => (await settle(400), r.refresh()) } : r;
+  };
+  await settle();
+  const first = await h.runHook("agent.open.before", { request: openRequest() });
+  now += 13 * 3_600_000; // past half of the lifetime
+  // Runs out of time while its workspace is looked up; the lookup ends later.
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest({ agentId: "slow", workspaceId: "ws-slow" }) }), undefined);
+  await settle(400);
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
+  await settle(150);
+  const renewed = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a3" }) });
+  assert.notEqual(tokenOf(renewed.env), tokenOf(first.env), "renewed");
+  assert.equal(mock.sessions.length, 2);
+  await stop();
+});

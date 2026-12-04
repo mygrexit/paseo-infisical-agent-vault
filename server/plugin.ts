@@ -405,7 +405,8 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       if (!entry) return null;
       const work = (async () => {
         const lease = await lock.shared(limit.signal);
-        // Past the budget the launch gives up; a fetch it started keeps a lease of its own.
+        // Past the budget the launch gives up and its lease ends, so from then on it changes no
+        // session state (see `SessionManager.acquire`); a fetch it started keeps a lease of its own.
         limit.signal.addEventListener("abort", () => lease.release(), { once: true });
         try {
           const ws = await resolveWorkspace(paseo, workspaceId);
@@ -414,7 +415,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
           // Not configured: the plugin stays out of the way. The vault cannot change while the
           // lease is held.
           if (!forLaunches()?.vault) return null;
-          const granted = await manager.acquire(ws.projectId, ws.projectName, lease, limit.signal);
+          const granted = await manager.acquire(ws.projectId, ws.projectName, lease);
           if (!granted) return null;
           // From here on, one connection: the one the session goes with.
           const { session, connection: used } = granted;
