@@ -47,6 +47,16 @@
 - Credential saves and deletes run one at a time
 - `docs/invariants.md` lists the invariants the tests check; the typecheck catches unchecked array and record
   access
+- The machine identity form shows which Infisical URL stored credentials are used with; the setup guide says to
+  save the URL first
+- A credential save the plugin refuses (such as a secret with a space in it) changes nothing and revokes no
+  session
+- At stop the plugin looks for sessions a request without an answer may have left, and the log says when it
+  could not and the next start has to
+- Switching on a service that shares a host with one assigned meanwhile in another window leaves the assignment
+  as it is and says why
+- README: limits for machines with the same name and Paseo home, untrusted workspaces right at creation, and
+  the single proxy CA file
 
 ## 1.0.1
 

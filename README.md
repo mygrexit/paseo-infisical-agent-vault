@@ -52,9 +52,10 @@ have moved since.
 5. **Connect Paseo.** In Paseo open *Settings*, pick the host, then *Plugins → Agent Vault*:
    - Under *Infisical*, enter the Infisical URL (`https://app.infisical.com`, `https://eu.infisical.com`, or your
      own instance) and the project ID. Under *Proxy*, enter the proxy URL. Click *Save*.
-   - Under *Machine identity*, paste the client ID and secret and click *Store*. Save the Infisical URL first: the
-     plugin logs in with the stored credentials right away, at the URL then saved, which the form shows. When you
-     move the host to another Infisical, change the URL first, then store that instance's credentials. The plugin then tests the connection: it
+   - Under *Machine identity*, paste the client ID and secret and click *Store*. Save the Infisical URL first:
+     the plugin logs in with the stored credentials right away, at the URL then saved, which the form shows. To
+     move the host to another Infisical, change the URL first, then store that instance's credentials. The
+     plugin then tests the connection: it
      checks the settings, the credentials, the login, the project, the granted services and the proxy, fetches
      a one-minute test session and revokes it right away. The first failing step is marked with what to do.
    - Once *Status* at the top says *Connected*, click *Edit* next to a project under *Projects* and switch on its
@@ -250,11 +251,15 @@ identity: at start each one revokes only its own leftovers. If Infisical cannot 
 tries again every five minutes. A session request that gets no clear answer may still have created a session;
 the plugin looks for it a few minutes later, also after a change of the connection or the credentials: the
 previous connection then looks with the access token it has. If that token is no longer accepted, the log says
-that sessions of the previous connection may stay active until they expire.
+that sessions of the previous connection may stay active until they expire. A revocation the previous
+connection can no longer make is left to the check of the connection in use, which finds the session when it
+uses the same Infisical, project and identity; the log says so once.
 
 Revocation reaches the proxy within its poll interval (60 seconds by default). Revoking at stop is best
-effort: Paseo terminates a stopping plugin after two seconds. When the stop runs out of that time (a launch under
-way holds it up), the log says so. That is why the plugin also cleans up at start.
+effort: Paseo terminates a stopping plugin after two seconds. At stop the plugin also looks for sessions a
+request without an answer may have left. When the stop runs out of that time (a launch under way holds it up)
+or cannot look, the log says so, and the next start's check revokes what is left. That is why the plugin also
+cleans up at start.
 
 Sessions and the Infisical access token live only in the plugin's memory; tokens and the client secret are never
 logged or shown, and the panel shows only "valid until". The connection test's session carries the label
@@ -264,9 +269,10 @@ logged or shown, and the panel shows only "valid until". The connection test's s
 
 - Only `http` and `mcp` services are listed.
 - Two services with an identical host pattern entry (`host:port`, port 443 when omitted) cannot share a
-  session. The settings and the panel do not let you switch on the second single service and say why. A service
-  that a whole bundle brings in is left out when it shares a host with a service already assigned, also when
-  it joins the bundle later; the bundle and the panel name it.
+  session. The settings and the panel do not let you switch on the second single service and say why, also when
+  another window assigned the first one meanwhile. A service that a whole bundle brings in is left out when it
+  shares a host with a service already assigned, also when it joins the bundle later; the bundle and the panel
+  name it.
 - A session holds at most 50 services, and an assignment at most 50 entries; a whole bundle counts as one.
 - Whole bundles are matched by name: after renaming a bundle in Infisical, switch it on again under its new name.
 - Assignments with whole bundles need this version or later. Switch bundles off before going back to an older
@@ -276,6 +282,14 @@ logged or shown, and the panel shows only "valid until". The connection test's s
   prompt with a new session; a running step is not interrupted.
 - The plugin sets `http.<address>.sslCAInfo` for Git, not `http.proxySSLCAInfo`. An `https://` proxy therefore
   needs a certificate the agent's system already trusts.
+- The host ID is the machine name plus a hash of the Paseo home's path. Two daemons on machines with the same
+  name and the same Paseo home path get the same ID, so each one's start revokes the other's sessions as
+  leftovers. Give such machines different names.
+- Paseo reports an untrusted workspace after creating it (`workspace.create.after`) and does not wait for
+  plugins. A launch that comes right with the creation can start before the mark is recorded and get a session.
+- The fetched proxy CA is kept in one file. After the proxy URL changes, agents started before keep that path,
+  which then holds the new proxy's CA; restart them. The connection test stores the CA it fetched from the
+  saved proxy URL, also before the plugin has applied that URL.
 
 ## Development
 
