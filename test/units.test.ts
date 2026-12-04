@@ -294,3 +294,31 @@ test("final review: a later request without an answer does not put off the check
   await passes(20);
   assert.equal(runs.length, 2, "nothing left to look for");
 });
+
+test("final review: building the variables again from an earlier result replaces this plugin's entries", () => {
+  const options = {
+    proxyUrl: "http://vault.internal:17323",
+    token: "tok-1",
+    caFile: "/ca.pem",
+    gitUrls: ["https://git.example/"],
+    generalProxy: true,
+    hostKeys: ["git.example:443"],
+  };
+  // An entry of the user's own, and two the daemon's environment holds.
+  const incoming = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.editor", GIT_CONFIG_VALUE_0: "vi" };
+  const first = buildEnv(options, incoming, { GIT_CONFIG_COUNT: "2" }).env;
+  assert.equal(first.GIT_CONFIG_COUNT, "4");
+  // Paseo may hand an agent's earlier variables back when it reopens it.
+  assert.deepEqual(buildEnv(options, first, { GIT_CONFIG_COUNT: "2" }).env, first, "the same, not appended again");
+  // A new token and settings without Git or the general proxy: nothing of the old session stays.
+  const next = buildEnv({ ...options, token: "tok-2", gitUrls: [], generalProxy: false, caFile: "" }, first, {}).env;
+  assert.ok(!JSON.stringify(next).includes("tok-1"), JSON.stringify(next));
+  assert.equal(next.GIT_CONFIG_COUNT, "1");
+  assert.equal(next.GIT_CONFIG_KEY_0, "core.editor");
+  assert.equal(next.AGENT_VAULT_CA_FILE, undefined);
+  assert.equal(next.HTTPS_PROXY, undefined);
+  // Starting from the daemon's numbering, the entries keep their place there too.
+  const fromDaemon = buildEnv(options, {}, { GIT_CONFIG_COUNT: "2" }).env;
+  assert.equal(fromDaemon.GIT_CONFIG_KEY_2, "http.https://git.example/.proxy");
+  assert.deepEqual(buildEnv(options, fromDaemon, { GIT_CONFIG_COUNT: "2" }).env, fromDaemon);
+});

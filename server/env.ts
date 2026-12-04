@@ -37,16 +37,64 @@ export interface BuiltEnv {
   warning: string | null;
 }
 
+/** A proxy URL with this plugin's user in it, so a session token. */
+function carriesToken(value: string | undefined): boolean {
+  return value !== undefined && value.includes(`//${PROXY_USER}:`);
+}
+
+/**
+ * `incoming` without what an earlier launch of this plugin put in, should Paseo hand back an
+ * agent's earlier variables: the proxy variables with a session token, the CA path variable and
+ * the Git entries for the proxy at the end of the list. Entries set by others stay as they are.
+ */
+function withoutOwn(incoming: Readonly<Record<string, string>>): Record<string, string> {
+  const env: Record<string, string> = { ...incoming };
+  delete env.AGENT_VAULT_CA_FILE;
+  for (const name of ["AGENT_VAULT_PROXY", "INFISICAL_AGENT_VAULT_URL", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]) {
+    if (carriesToken(env[name])) delete env[name];
+  }
+  const count = "GIT_CONFIG_COUNT" in env ? parseGitConfigCount(env.GIT_CONFIG_COUNT) : 0;
+  if (!count) return env;
+  // Ours come last, as `buildEnv` appends them: per address `http.<address>.proxy` with a token,
+  // then its sslCAInfo and proxyAuthMethod entries. Only such a tail is taken off; entries before
+  // it, also ones from the daemon's environment that `env` does not hold, keep their numbers.
+  const key = (i: number) => env[`GIT_CONFIG_KEY_${i}`];
+  let start = count;
+  for (let end = count; end > 0; ) {
+    let i = end - 1;
+    while (i >= 0 && /^http\..+\.(sslCAInfo|proxyAuthMethod)$/.test(key(i) ?? "")) i--;
+    const m = i >= 0 ? /^http\.(.+)\.proxy$/.exec(key(i) ?? "") : null;
+    if (!m || !carriesToken(env[`GIT_CONFIG_VALUE_${i}`])) break;
+    const address = m[1];
+    let same = true;
+    for (let j = i + 1; j < end; j++) {
+      if (key(j) !== `http.${address}.sslCAInfo` && key(j) !== `http.${address}.proxyAuthMethod`) same = false;
+    }
+    if (!same) break;
+    start = i;
+    end = i;
+  }
+  for (let i = start; i < count; i++) {
+    delete env[`GIT_CONFIG_KEY_${i}`];
+    delete env[`GIT_CONFIG_VALUE_${i}`];
+  }
+  if (start < count) env.GIT_CONFIG_COUNT = String(start);
+  return env;
+}
+
 /**
  * Returns `incoming` plus this plugin's variables. Git entries continue the numbering of the
- * incoming `GIT_CONFIG_COUNT`, else the daemon's, so entries set by others stay intact.
+ * incoming `GIT_CONFIG_COUNT`, else the daemon's, so entries set by others stay intact. What an
+ * earlier launch of this plugin put into `incoming` is replaced, not added to, so building again
+ * from the result gives the same variables.
  */
 export function buildEnv(
   options: EnvOptions,
-  incoming: Readonly<Record<string, string>>,
+  given: Readonly<Record<string, string>>,
   daemonEnv: Readonly<Record<string, string | undefined>>,
 ): BuiltEnv {
   const proxy = proxyWithToken(options.proxyUrl, options.token);
+  const incoming = withoutOwn(given);
   const env: Record<string, string> = { ...incoming };
   env.AGENT_VAULT_PROXY = proxy;
   env.INFISICAL_AGENT_VAULT_URL = proxy;
