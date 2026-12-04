@@ -157,12 +157,54 @@ export function setWholeBundle(
   return tidy(on ? [...rest, bundleEntry(bundle)] : rest);
 }
 
+/** Why a service cannot be switched on in a list: it shares a host with a service the list uses. */
+export interface SwitchOnClash {
+  service: string;
+  /** The used services it shares a host with. */
+  with: string[];
+  keys: string[];
+  /** It is a member of a whole bundle that leaves it out, so "Use … instead" can take it. */
+  leftOut: boolean;
+}
+
 /**
- * Switches one service on or off. Off also turns every whole bundle that holds it into single
- * entries for its other services, so the rest of that bundle stays assigned. Members the bundle
- * used stay. Members it left out come in, in the bundle's order, where they clash with nothing the
- * new list reaches, for example when they only shared a host with the service switched off; the
- * others are not taken over, since as single entries they would clash for real.
+ * Whether switching `name` on in `entries` would clash with a service the list uses; null when it
+ * can be switched on (or is used already).
+ */
+export function switchOnClash(entries: readonly string[], name: string, catalog: readonly Listed[]): SwitchOnClash | null {
+  const service = catalog.find((s) => s.name === name);
+  if (!service) return null;
+  const { services, leftOut } = expandEntries(entries, catalog);
+  if (services.includes(name)) return null;
+  const clashes = conflictsWith(
+    service,
+    catalog.filter((s) => services.includes(s.name)),
+  );
+  if (clashes.length === 0) return null;
+  return {
+    service: name,
+    with: clashes.map((c) => c.b),
+    keys: [...new Set(clashes.flatMap((c) => c.keys))],
+    leftOut: leftOut.some((l) => l.service === name),
+  };
+}
+
+export function describeSwitchOnClash(c: SwitchOnClash): string {
+  return (
+    `${c.service} was not switched on: it shares ${c.keys.join(", ")} with ${c.with.join(", ")}, which this list ` +
+    `now uses. ${c.leftOut ? `Use “Use ${c.service} instead” to take it.` : `Switch ${c.with.join(", ")} off first.`}`
+  );
+}
+
+/**
+ * Switches one service on or off. On adds it as a single entry, unless it would clash with a
+ * service the list uses (see `switchOnClash`): the list then stays as it is, so a change decided
+ * on an older view of the list never makes two single entries on one host. Off also turns every
+ * whole bundle that holds it into single entries for its other services, so the rest of that
+ * bundle stays assigned. Members the bundle used stay. Members it left out come in, in the
+ * bundle's order, where they clash with nothing the new list reaches, for example when they only
+ * shared a host with the service switched off; the others are not taken over, since as single
+ * entries they would clash for real.
  */
 export function setSingleService(
   entries: readonly string[],
@@ -170,7 +212,7 @@ export function setSingleService(
   on: boolean,
   catalog: readonly Listed[],
 ): string[] {
-  if (on) return tidy([...entries, name]);
+  if (on) return switchOnClash(entries, name, catalog) ? tidy(entries) : tidy([...entries, name]);
   const used = new Set(expandEntries(entries, catalog).services);
   const split = entries
     .filter((e) => isBundleEntry(e) && membersOf(catalog, bundleOf(e)).some((s) => s.name === name))

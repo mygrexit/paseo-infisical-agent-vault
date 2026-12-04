@@ -1,19 +1,22 @@
 import { useMemo, useState } from "react";
 import { View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { SettingsAction, SettingsCard, SettingsRow, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { SettingsAction, SettingsCard, SettingsRow, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import {
   bundleGroups,
   describeLeftOut,
   bundleOf,
   bundleState,
+  describeSwitchOnClash,
   entryLabel,
   expandEntries,
   isBundleEntry,
   preferService,
   setSingleService,
   setWholeBundle,
+  switchOnClash,
   type BundleGroup,
+  type SwitchOnClash,
 } from "../shared/assignment";
 import { conflictsWith } from "../shared/hosts";
 import { assignmentEntrySchema } from "../shared/settings";
@@ -45,11 +48,15 @@ export function BundlePicker({
 }: {
   services: readonly CatalogService[];
   entries: readonly string[];
-  /** Gets a function from the latest saved entries to the new ones. */
-  onChange(change: (entries: readonly string[]) => string[]): void;
+  /**
+   * Gets a function from the latest saved entries to the new ones, which may differ from `entries`
+   * when another window saved meanwhile; resolves once the change is saved.
+   */
+  onChange(change: (entries: readonly string[]) => string[]): Promise<unknown> | void;
   disabled?: boolean;
   theme: PluginTheme;
 }) {
+  const toast = useToast();
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const groups = useMemo(() => bundleGroups(services), [services]);
   const { services: reachedList, dropped, leftOut } = useMemo(
@@ -95,7 +102,19 @@ export function BundlePicker({
         }
         value={isOn}
         disabled={disabled || conflicts.length > 0}
-        onValueChange={(value) => onChange((latest) => setSingleService(latest, service.name, value, services))}
+        onValueChange={(value) => {
+          // The switch was offered for the list on screen; the saved list may by now use a service
+          // this one clashes with. Then the list stays as it is and the toast says why.
+          let clash: SwitchOnClash | null = null;
+          void Promise.resolve(
+            onChange((latest) => {
+              clash = value ? switchOnClash(latest, service.name, services) : null;
+              return setSingleService(latest, service.name, value, services);
+            }),
+          ).then(() => {
+            if (clash) toast.error(describeSwitchOnClash(clash));
+          });
+        }}
       />
     );
   };

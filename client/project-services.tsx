@@ -53,7 +53,7 @@ function Bundles({
   services: readonly CatalogService[];
   entries: readonly string[];
   catalogError: string | null;
-  onChange(change: (entries: readonly string[]) => string[]): void;
+  onChange(change: (entries: readonly string[]) => string[]): Promise<unknown> | void;
   disabled: boolean;
   theme: PluginTheme;
 }) {
@@ -164,7 +164,7 @@ export function ProjectServicesEditor({
         services={services}
         entries={entries}
         catalogError={catalogError ?? null}
-        onChange={(next) => void change((v) => next(assignedServices(v, projectId)))}
+        onChange={(next) => change((v) => next(assignedServices(v, projectId)))}
         disabled={off}
         theme={theme}
       />
@@ -209,7 +209,7 @@ function DefaultsEditor({
         onChange={(next) => {
           setBusy(true);
           let tooMany = false;
-          void update((v) => {
+          return update((v) => {
             const list = next(v.defaultServices);
             if (list.length > MAX_ENTRIES) {
               tooMany = true;

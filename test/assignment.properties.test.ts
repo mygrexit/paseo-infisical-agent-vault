@@ -5,14 +5,17 @@ import {
   bundleEntry,
   bundleOf,
   describeAssignment,
+  describeSwitchOnClash,
   expandEntries,
   isBundleEntry,
   preferService,
   setSingleService,
   setWholeBundle,
+  switchOnClash,
 } from "../shared/assignment";
 import { conflictsWith, findConflicts, hostKeys } from "../shared/hosts";
 import type { CatalogService } from "../shared/rpc";
+import { nth } from "./harness";
 
 /*
  * Invariants A1-A7 of the assignment logic, checked over generated catalogs and entry lists. Pools
@@ -260,7 +263,7 @@ test("A4: no change the picker offers ends in two single entries on one host", (
 });
 
 test("A4: the switches without a pick from the picker", () => {
-  // Switching a whole bundle on or off, or a used service off, adds no single entry that clashes.
+  // Switching a whole bundle on or off, or any service on or off, adds no single entry that clashes.
   fc.assert(
     fc.property(validCaseArb, fc.constantFrom(...BUNDLE_POOL), fc.boolean(), ({ catalog, entries }, bundle, on) => {
       assert.deepEqual(singleClashes(setWholeBundle(entries, bundle, on, catalog), catalog), []);
@@ -270,6 +273,8 @@ test("A4: the switches without a pick from the picker", () => {
   fc.assert(
     fc.property(validCaseArb, fc.constantFrom(...SERVICE_POOL), ({ catalog, entries }, name) => {
       assert.deepEqual(singleClashes(setSingleService(entries, name, false, catalog), catalog), []);
+      // Switched on whatever it clashes with: the list stays as it is then.
+      assert.deepEqual(singleClashes(setSingleService(entries, name, true, catalog), catalog), []);
       if (byName(catalog, name)) assert.deepEqual(singleClashes(preferService(entries, name, catalog), catalog), []);
     }),
     params,
@@ -321,7 +326,7 @@ const staleCaseArb = catalogArb.chain((catalog) =>
   })),
 );
 
-test("A4-stale: a change decided on the list shown and applied to the list saved by then adds no clash", { todo: "F2" }, () => {
+test("A4-stale: a change decided on the list shown and applied to the list saved by then adds no clash", () => {
   fc.assert(
     fc.property(staleCaseArb, stepArb, ({ catalog, view, latest }, step) => {
       const after = applyStale(view, latest, step, catalog);
@@ -450,4 +455,23 @@ test("A7: the summary mentions left-out services exactly when there are some", (
     }),
     params,
   );
+});
+
+test("final review: switching on a service that clashes with one saved meanwhile leaves the list as it is", () => {
+  // The picker showed an empty list, so svc-api2's switch was on offer; meanwhile another window
+  // saved svc-api, on the same host. Before the fix both ended up as single entries, and every
+  // launch of the project failed with "Conflicting services".
+  const catalog = [svc("svc-api", ["core"], "api.example"), svc("svc-api2", ["extra"], "api.example")];
+  assert.equal(conflictsWith(nth(catalog, 1), servicesOf(catalog, expandEntries([], catalog).services)).length, 0);
+  const latest = ["svc-api"];
+  assert.deepEqual(setSingleService(latest, "svc-api2", true, catalog), ["svc-api"]);
+  const clash = switchOnClash(latest, "svc-api2", catalog);
+  assert.deepEqual(clash, { service: "svc-api2", with: ["svc-api"], keys: ["api.example:443"], leftOut: false });
+  assert.match(describeSwitchOnClash(clash!), /svc-api2 was not switched on: it shares api.example:443 with svc-api.*Switch svc-api off first/);
+  // A member a whole bundle leaves out can be taken with "Use … instead".
+  const whole = ["bundle:extra", "svc-api"];
+  assert.equal(switchOnClash(whole, "svc-api2", catalog)?.leftOut, true);
+  assert.match(describeSwitchOnClash(switchOnClash(whole, "svc-api2", catalog)!), /Use “Use svc-api2 instead”/);
+  // Without a clash it is switched on as before.
+  assert.deepEqual(setSingleService([], "svc-api2", true, catalog), ["svc-api2"]);
 });
