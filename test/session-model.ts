@@ -69,7 +69,8 @@ export interface Pacer {
 }
 
 /**
- * What the checks report. S1 and S3 come in parts, as the current code keeps only some of them:
+ * What the checks report. S1 and S3 come in parts, so a failure says which part broke (PR 2 found
+ * the code of then kept only some of them):
  * - S1: the sessions an operation must end are revoked once everything has settled.
  * - S1-known: sessions the plugin had received before the operation began are revoked when it
  *   completes, unless another such operation was still running when it began.
@@ -234,7 +235,9 @@ interface LaunchRec {
  * An operation after which S1 holds: panel revoke, credential change, connection change, stop.
  * A panel revoke, a credential change and a stop complete when their RPC or stop call returns. A
  * connection change begins when the plugin retires the old client and completes when it first
- * uses the new one; it has no answer of its own. A panel revoke must end the project's sessions
+ * uses the new one; it has no answer of its own. (Since PR 3 the plugin retires the old client
+ * after revoking its sessions, just before it makes the new one, so the recorded start is late;
+ * the scope below does not depend on it, and every part of S1 is checked.) A panel revoke must end the project's sessions
  * asked for before it began; the others every session asked for before they completed (a
  * connection change: every session of the connections before).
  */

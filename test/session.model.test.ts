@@ -309,6 +309,28 @@ test("example: a credential change during a connection change keeps the settings
   assert.deepEqual(found, []);
 });
 
+test("example: a stop during a credential change", async () => {
+  // Found at FC_RUNS=2000 during PR 3: catalog refresh, launch in wsA1 with the answer to the
+  // session request held, save credentials, a new assignment and another launch, stop. The save must still revoke the session of the old credentials, and
+  // no launch may decide on a session once the stop began.
+  const found = await example(["S1-strict", "S1-handout", "S2", "S2-latest", "S3"], async (w, pacer) => {
+    // A refresh first, so S3 compares later launches with the assignment as saved.
+    w.run({ t: "catalog", service: "svc-mail", bundle: "extra", refresh: true }, 0);
+    await settleManual(w);
+    await launchUnderWay(w, pacer);
+    // Each one in turn reaches the host lock before the next begins.
+    w.run({ t: "credSave" }, 1);
+    const save = lastOp(w);
+    await w.quiet();
+    w.run({ t: "assign", project: "prj-a", entries: ["svc-api2"] }, 2);
+    w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 3);
+    await w.quiet();
+    w.run({ t: "stop" }, 4);
+    await waitsFor(w, pacer, CREATE_ANSWER, () => save.end !== null);
+  });
+  assert.deepEqual(found, []);
+});
+
 test(
   "example: a catalog refresh does not join a read that began before it was asked for",
   // Hold Infisical's answer to the catalog read; svc-mail joins bundle core and the panel

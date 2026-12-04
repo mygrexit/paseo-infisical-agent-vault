@@ -145,8 +145,11 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   const hookBudget = deps.hookBudgetMs ?? HOOK_BUDGET_MS;
   /** The settings as applied and the Infisical connection made from them; replaced, never changed. */
   let connection: Connection | null = null;
+  let stopped = false;
+  /** The connection launches decide with: none once the plugin is stopping. */
+  const forLaunches = (): Connection | null => (stopped ? null : connection);
   const lock = new HostLock();
-  const manager = new SessionManager(deps.hostId ?? computeHostId(daemonEnv), () => connection, now, log);
+  const manager = new SessionManager(deps.hostId ?? computeHostId(daemonEnv), forLaunches, now, log);
   const settingsHandle = server.registerSettings(settingsDefinition);
   const dataDir = deps.dataDir ?? defaultDataDir(daemonEnv);
   const proxyCa = new ProxyCaStore(
@@ -160,7 +163,6 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   let credentialGeneration = 0;
   const untrusted = new UntrustedStore(dataDir);
   const workspaces = new Map<string, WorkspaceInfo>();
-  let stopped = false;
 
   const createApi =
     deps.createApi ??
@@ -221,6 +223,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
    * launch runs or starts, so every session of the old vault is known here and none is added.
    */
   async function replaceConnection(next: Settings, key: string): Promise<void> {
+    // After a stop there is no connection; the stop revokes what is left.
     if (stopped) return;
     const old = connection?.vault;
     if (old) {
@@ -368,7 +371,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   ): Promise<Granted | null> {
     if (!workspaceId) return null;
     await withTimeout(initialLoad, hookBudget, "settings not loaded").catch(() => undefined);
-    const entry = connection;
+    const entry = forLaunches();
     if (!entry) return null;
     const limit = budget(hookBudget);
     let projectId: string | null = null;
@@ -383,7 +386,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
           if (ws.untrusted) return null;
           // Not configured: the plugin stays out of the way. The vault cannot change while the
           // lease is held.
-          if (!connection?.vault) return null;
+          if (!forLaunches()?.vault) return null;
           const granted = await manager.acquire(ws.projectId, ws.projectName, lease, limit.signal);
           if (!granted) return null;
           // From here on, one connection: the one the session goes with.
@@ -677,6 +680,8 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   pruneTimer.unref?.();
 
   return async () => {
+    // From now on no launch decides on a session (see `forLaunches`); fetches under way end in
+    // their project's turn, and changes waiting for the lock still see the connection they change.
     stopped = true;
     clearInterval(pruneTimer);
     unsubscribe();
