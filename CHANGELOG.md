@@ -23,8 +23,10 @@
 - A service taken out of a bundle is revoked from older sessions too, and from a session fetched meanwhile
 - A start uses one set of settings for its session, proxy URL, CA and Git entries; a start under way when the
   proxy changes finishes with the settings it began with, the next start gets the new ones
-- Revoke, stop and changes of the connection or credentials wait for starts under way, so sessions those starts
-  fetch are revoked too, and run one after another; starts wait for them within their 10 s
+- Stop and changes of the connection or credentials wait for starts under way, so sessions those starts fetch
+  are revoked too, and run one after another; starts wait for them within their 10 s
+- *Revoke* waits for the project's own session requests under way, so sessions they fetch are revoked too, and
+  no longer holds up starts in other projects
 - A credential change connects with the settings as saved, also during a connection change
 - Settings saved while a change or the revocation after an assignment change runs reach the next start at once
 - Starts that wait while the plugin stops get no session
@@ -34,8 +36,11 @@
 - An unreadable `untrusted.json` blocks sessions until it can be read again; the panel shows workspaces blocked
   only through this file
 - A newer settings change made during the start is no longer replaced by the first read
-- A session request without an answer is followed by a check for the session a few minutes later; the check for
-  leftovers repeats when Infisical lists more than 5,000
+- A session request without an answer is followed by a check for the session a few minutes later, also when a
+  check for leftovers is running or the connection changes meanwhile (then the previous connection looks with its
+  access token, and the log says when it cannot); the check for leftovers repeats when Infisical lists more than
+  5,000
+- A stop that runs out of time before every session is revoked says so in the log
 - Secrets are removed from error messages before they are shortened
 - `npm run smoke` refuses a plain-http Infisical URL other than localhost, like the plugin
 - Credential saves and deletes run one at a time

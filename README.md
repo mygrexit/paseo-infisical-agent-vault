@@ -136,9 +136,11 @@ secret can do the same from anywhere Infisical accepts the login. Keep that reac
 - **Revocation:** when a project's assignment changes (in the settings or the panel), from the panel's
   *Revoke*, when the plugin stops, and at start for sessions an earlier run of this host left behind (for example after the daemon was killed).
   A session that holds a service the assignment no longer reaches, such as one taken out of a whole bundle in
-  Infisical, is revoked once the plugin has read the service list again. *Revoke*, a stop and a change of the
-  connection or the credentials wait for launches under way, so sessions those launches fetch are revoked too. When credentials
-  are replaced or deleted while Infisical cannot be reached, the app says how many sessions stay valid.
+  Infisical, is revoked once the plugin has read the service list again. *Revoke* waits for the project's own
+  session requests under way and does not hold up launches of other projects; a stop and a change of the
+  connection or the credentials wait for every launch under way. Either way, sessions those launches fetch are
+  revoked too. When credentials are replaced or deleted while Infisical cannot be reached, the app says how many
+  sessions stay valid.
 - **Running agents:** variables only apply at launch. After a change or expiry, running agents and terminals
   of the project lose access within about a minute. The panel then shows *Restart needed* with a button that
   reopens the project's agents (this interrupts a running step). Reopen terminals yourself.
@@ -243,10 +245,14 @@ Each session carries the label `paseo <project name>` and the metadata `app=pase
 `paseo-project=<Paseo project id>` and, unless switched off, `paseo-project-name`. Label and metadata stay in
 Infisical's logs. The host ID (machine name plus a hash of the Paseo home) lets several daemons share one
 identity: at start each one revokes only its own leftovers. If Infisical cannot be reached then, the plugin
-tries again every five minutes.
+tries again every five minutes. A session request that gets no clear answer may still have created a session;
+the plugin looks for it a few minutes later, also after a change of the connection or the credentials: the
+previous connection then looks with the access token it has. If that token is no longer accepted, the log says
+that sessions of the previous connection may stay active until they expire.
 
 Revocation reaches the proxy within its poll interval (60 seconds by default). Revoking at stop is best
-effort: Paseo terminates a stopping plugin after two seconds. That is why the plugin also cleans up at start.
+effort: Paseo terminates a stopping plugin after two seconds. When the stop runs out of that time (a launch under
+way holds it up), the log says so. That is why the plugin also cleans up at start.
 
 Sessions and the Infisical access token live only in the plugin's memory; tokens and the client secret are never
 logged or shown, and the panel shows only "valid until". The connection test's session carries the label
