@@ -331,6 +331,26 @@ test("example: a stop during a credential change", async () => {
   assert.deepEqual(found, []);
 });
 
+test("example: an assignment saved while a connection change revokes reaches the launches waiting for it", async () => {
+  // Found at FC_RUNS=2000 during PR 3: catalog refresh, launch in wsA1, hold revocations, change
+  // the connection to Infisical B, save a new assignment of prj-a, launch in wsA1, let the
+  // revocations through. The launch waits for the change and must get the new assignment.
+  const found = await example(["S2", "S2-latest", "S3"], async (w, pacer) => {
+    w.run({ t: "catalog", service: "svc-mail", bundle: "extra", refresh: true }, 0);
+    await settleManual(w);
+    w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 1);
+    await settleManual(w);
+    pacer.hold(REVOKE_REQUEST);
+    w.run({ t: "connection", to: "B", pick: 0 }, 2);
+    await waitUntil(w, () => pacer.waiting(REVOKE_REQUEST) > 0);
+    w.run({ t: "assign", project: "prj-a", entries: ["svc-api2"] }, 3);
+    w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 4);
+    await w.quiet();
+    pacer.release(REVOKE_REQUEST);
+  });
+  assert.deepEqual(found, []);
+});
+
 test(
   "example: a catalog refresh does not join a read that began before it was asked for",
   // Hold Infisical's answer to the catalog read; svc-mail joins bundle core and the panel

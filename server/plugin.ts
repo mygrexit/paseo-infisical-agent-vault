@@ -192,13 +192,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       return;
     }
     await lock.exclusive(async () => {
-      // The settings as saved by the time no launch runs; launches waiting for the lock go on
-      // with them.
-      const state = await settingsHandle.read();
-      const latest = state.status === "ready" ? (state.values as Settings) : next;
-      const key = connectionKey(latest, credentialGeneration);
-      if (key === connection?.key) applyOrdinary(latest);
-      else await replaceConnection(latest, key);
+      const latest = await savedOr(next);
+      if (connectionKey(latest, credentialGeneration) === connection?.key) applyOrdinary(latest);
+      else await replaceConnection(latest);
     });
   }
 
@@ -218,11 +214,19 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       .catch((error: Error) => log(`could not revoke after an assignment change: ${error.message}`));
   }
 
+  /** The settings as saved, or `fallback` while the document is invalid. */
+  async function savedOr(fallback: Settings): Promise<Settings> {
+    const state = await settingsHandle.read();
+    return state.status === "ready" ? (state.values as Settings) : fallback;
+  }
+
   /**
    * Puts a connection with a new vault in place. Runs with the host lock held exclusively: no
    * launch runs or starts, so every session of the old vault is known here and none is added.
+   * The new connection is made from the settings as saved once the old sessions are revoked, so
+   * launches waiting for the lock go on with what was saved meanwhile.
    */
-  async function replaceConnection(next: Settings, key: string): Promise<void> {
+  async function replaceConnection(fallback: Settings): Promise<void> {
     // After a stop there is no connection; the stop revokes what is left.
     if (stopped) return;
     const old = connection?.vault;
@@ -233,6 +237,11 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       // as the credential files may hold another identity by then.
       old.api.retire?.();
     }
+    const next = await savedOr(fallback);
+    // Nothing new after a stop began; the stop revokes what is left.
+    if (stopped) return;
+    refreshCaIfDue(next);
+    const key = connectionKey(next, credentialGeneration);
     const complete =
       missingConnectionSettings(next).filter((m) => m !== "proxy URL").length === 0 &&
       !infisicalUrlProblem(next.infisicalUrl);
@@ -615,11 +624,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
    */
   async function reconnect(): Promise<void> {
     credentialGeneration++;
-    const state = await settingsHandle.read();
-    const next = state.status === "ready" ? (state.values as Settings) : connection?.settings;
-    if (!next) return;
-    refreshCaIfDue(next);
-    await replaceConnection(next, connectionKey(next, credentialGeneration));
+    if (connection) await replaceConnection(connection.settings);
   }
 
   /**
