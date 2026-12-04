@@ -77,6 +77,8 @@ export const SESSION_LABEL_MAX = 128;
 const METADATA_VALUE_MAX = 1020;
 const CATALOG_MAX_AGE_MS = 60_000;
 const MINT_TIMEOUT_MS = 15_000;
+/** 4xx answers that say a gateway or server stopped waiting, not that Infisical refused. */
+const GATEWAY_GAVE_UP = new Set([408, 499]);
 
 export class VaultUnavailableError extends Error {
   constructor(message: string) {
@@ -318,9 +320,11 @@ export class SessionManager {
         timeoutSignal(MINT_TIMEOUT_MS),
       );
     } catch (error) {
-      // Infisical refused the request (4xx): no session exists. Otherwise one may.
+      // Infisical refused the request (4xx): no session exists. Otherwise one may, also after a
+      // timeout a gateway answers itself (408, 499): the request may have gone through.
       const status = error instanceof InfisicalError ? error.status : null;
-      if (status === null || status < 400 || status >= 500) this.onUncertainCreate(connection.vault);
+      const refused = status !== null && status >= 400 && status < 500 && !GATEWAY_GAVE_UP.has(status);
+      if (!refused) this.onUncertainCreate(connection.vault);
       throw new VaultUnavailableError((error as Error).message);
     }
     const ttlMs = settings.sessionTtlHours * 3_600_000;

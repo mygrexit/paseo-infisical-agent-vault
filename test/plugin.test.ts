@@ -1282,3 +1282,34 @@ test("final review: a login that hangs does not hold up callers past their own t
   assert.equal(await outcome(first), "Infisical did not answer in time");
   assert.equal(await outcome(second), "Infisical did not answer in time", "a caller joining the login gives up too");
 });
+
+test("final review: a gateway timeout to a session request is looked for later", async () => {
+  let clock = Date.now();
+  const { h, stop } = start(
+    { defaultServices: ["test-b"] },
+    {
+      now: () => clock,
+      pruneIntervalMs: 20,
+      createApi: (s: any) => {
+        const api = lossyApi(s, { lossy: () => false });
+        return {
+          ...api,
+          // The request reached Infisical; the gateway gave up waiting and answered 408 itself.
+          createSession: async (input: any, signal?: AbortSignal) => {
+            await api.createSession(input, signal);
+            throw new InfisicalError("Infisical refused POST /api/v1/agent-vault/sessions (HTTP 408)", 408, null);
+          },
+        };
+      },
+    },
+  );
+  await settle(200);
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  assert.equal(mock.activeSessions().length, 1, "Infisical created the session");
+  for (let i = 0; i < 2; i++) {
+    clock += 6 * 60_000;
+    await settle(200);
+  }
+  assert.equal(mock.activeSessions().length, 0, "the check a few minutes later revoked it");
+  await stop();
+});
