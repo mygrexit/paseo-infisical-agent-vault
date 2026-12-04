@@ -1,7 +1,8 @@
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { X509Certificate } from "node:crypto";
 import { ProxyCaStore, type FetchedCa } from "../server/proxy-ca";
 import { fetchProxyCa } from "../server/proxy-ca";
 import { join } from "node:path";
@@ -259,4 +260,41 @@ test("review 2: a proxy change while a start waits for the CA: that start keeps 
   const next = (await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) })).env;
   assert.ok(next.AGENT_VAULT_PROXY.endsWith(`@${new URL(other).host}`));
   await stop();
+});
+
+test("ci: launches get the CA path only once its record is written, so a restart finds it", async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "av-ca-")), "store");
+  const store = new ProxyCaStore(dir, () => fetchProxyCa(mock.url));
+  let done = false;
+  const refresh = store.refresh("http://a:1").finally(() => (done = true));
+  let early = false;
+  while (!done) {
+    if (store.pathFor("http://a:1") && !existsSync(join(dir, "proxy-ca.json"))) early = true;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await refresh;
+  assert.equal(early, false, "the path was handed out before the record was written");
+  const again = new ProxyCaStore(dir, async () => {
+    throw new Error("down");
+  });
+  await again.load();
+  assert.equal(again.pathFor("http://a:1"), join(dir, "proxy-ca.pem"));
+});
+
+test("ci: a stop waits for a CA write under way", async () => {
+  const one = start();
+  await one.open();
+  mock.caPem = CA_B;
+  const refreshing = one.ca({ refresh: true });
+  await settle(5);
+  await one.stop();
+  await refreshing.catch(() => undefined);
+  const pem = readFileSync(join(one.dir, "proxy-ca.pem"), "utf8");
+  const record = JSON.parse(readFileSync(join(one.dir, "proxy-ca.json"), "utf8")) as { fingerprint: string };
+  assert.equal(record.fingerprint, `SHA256:${new X509Certificate(pem).fingerprint256}`, "file and record match");
+  mock.caPem = null;
+  const two = start({}, one.dir);
+  const env = await two.open();
+  assert.equal(env.AGENT_VAULT_CA_FILE, join(one.dir, "proxy-ca.pem"));
+  await two.stop();
 });

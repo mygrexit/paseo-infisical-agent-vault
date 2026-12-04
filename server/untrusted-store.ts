@@ -60,6 +60,11 @@ export class UntrustedStore {
     await this.save();
   }
 
+  /** Resolves once every write handed in so far has ended. */
+  async idle(): Promise<void> {
+    await this.chain;
+  }
+
   private save(): Promise<void> {
     const next = this.chain.then(async () => {
       // Writing before the record was read would drop the workspaces it holds.

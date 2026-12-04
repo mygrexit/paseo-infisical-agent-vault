@@ -238,11 +238,13 @@ export class ProxyCaStore {
       // Written every time, so a file deleted in the meantime comes back.
       await ensurePrivateDir(this.dir);
       await writeFileAtomic(this.pemPath, ca.pem, 0o644);
+      let record: StoredCa;
+      let message: string | null = null;
       if (previous && previous.proxyUrl === url && previous.fingerprint === ca.fingerprint) {
-        this.state = { ...previous, validTo: ca.validTo, fetchedAt };
+        record = { ...previous, validTo: ca.validTo, fetchedAt };
       } else {
         const changed = previous !== null && previous.proxyUrl === url;
-        this.state = {
+        record = {
           proxyUrl: url,
           fingerprint: ca.fingerprint,
           validTo: ca.validTo,
@@ -250,12 +252,16 @@ export class ProxyCaStore {
           changedAt: changed ? fetchedAt : null,
           previousFingerprint: changed ? previous!.fingerprint : null,
         };
-        if (changed) this.log(`the proxy's CA changed from ${previous!.fingerprint} to ${ca.fingerprint}`);
-        else this.log(`stored the CA of the proxy at ${url} (${ca.fingerprint})`);
+        message = changed
+          ? `the proxy's CA changed from ${previous!.fingerprint} to ${ca.fingerprint}`
+          : `stored the CA of the proxy at ${url} (${ca.fingerprint})`;
       }
+      // Launches get the path only once the record is written, so a restart finds what they use.
+      await this.save(record);
+      this.state = record;
+      if (message) this.log(message);
       if (this.error?.proxyUrl === url) this.error = null;
       this.failedAt.delete(url);
-      await this.save();
     });
     this.chain = next.catch(() => undefined);
     return next;
@@ -265,8 +271,9 @@ export class ProxyCaStore {
   dismissChange(): Promise<void> {
     const next = this.chain.then(async () => {
       if (!this.state?.changedAt) return;
-      this.state = { ...this.state, changedAt: null, previousFingerprint: null };
-      await this.save();
+      const record = { ...this.state, changedAt: null, previousFingerprint: null };
+      await this.save(record);
+      this.state = record;
     });
     this.chain = next.catch(() => undefined);
     return next;
@@ -291,8 +298,13 @@ export class ProxyCaStore {
     };
   }
 
-  private async save(): Promise<void> {
+  private async save(state: StoredCa): Promise<void> {
     await ensurePrivateDir(this.dir);
-    await writeFileAtomic(this.statePath, JSON.stringify(this.state, null, 2) + "\n", 0o600);
+    await writeFileAtomic(this.statePath, JSON.stringify(state, null, 2) + "\n", 0o600);
+  }
+
+  /** Resolves once every write handed in so far has ended. */
+  async idle(): Promise<void> {
+    await this.chain;
   }
 }

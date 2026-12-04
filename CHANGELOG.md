@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- A fetched proxy CA is handed to launches only once its record is written, and a stop waits for writes under
+  way, so a restart right after the first fetch still finds the CA
+
 ## 1.1.0
 
 - A service a bundle leaves out because it shares a host with another one gets a *Use … instead* action
