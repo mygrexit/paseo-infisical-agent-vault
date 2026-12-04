@@ -31,7 +31,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
-    "smoke": "node --import tsx scripts/smoke.ts"
+    "smoke": "node --import tsx scripts/smoke.ts",
+    "build:check": "node scripts/compile-check.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.18.2",
