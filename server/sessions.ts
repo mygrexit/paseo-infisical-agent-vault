@@ -43,8 +43,9 @@ interface ProjectState {
   sessions: Map<string, LiveSession>;
   /**
    * Decisions and fetches of this project, one at a time: a launch that needs a session, a
-   * renewal, and the revocations after an assignment or catalog change. Each reads the connection
-   * when its turn comes, so a change queues behind everything decided with what it replaces.
+   * renewal, a panel revoke, and the revocations after an assignment or catalog change. Each reads
+   * the connection when its turn comes, so a change queues behind everything decided with what it
+   * replaces.
    */
   queue: SerialQueue;
   /** A renewal is queued or running. */
@@ -371,12 +372,15 @@ export class SessionManager {
   }
 
   /**
-   * Revokes a project's sessions. Running launches with them lose access within about a minute.
+   * Revokes a project's sessions in the project's turn, so a session being fetched for it now is
+   * revoked too; other projects are not held up. Running launches with them lose access within
+   * about a minute.
    */
   async revokeProject(projectId: string, reason: string): Promise<{ revoked: number; failed: number }> {
     const state = this.projects.get(projectId);
+    // No record: nothing was ever fetched for the project, nor is being fetched.
     if (!state) return { revoked: 0, failed: 0 };
-    const ids = this.retire(state, reason, () => true);
+    const ids = await state.queue.run(() => this.retire(state, reason, () => true));
     return this.flushRevokeQueue(ids);
   }
 

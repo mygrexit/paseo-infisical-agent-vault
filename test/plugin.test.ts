@@ -1047,3 +1047,25 @@ test("review 3: an old connection's check for leftovers that cannot log in says 
     await other.stop();
   }
 });
+
+test("review 3: a panel revoke does not hold up starts in other projects", async () => {
+  const { h, stop, logs } = start({ defaultServices: ["test-b"] }, { hookBudgetMs: 400 });
+  await settle();
+  assert.ok(await h.runHook("agent.open.before", { request: openRequest({ agentId: "b1", workspaceId: "ws-b" }) }));
+  mock.delays = { "/api/v1/agent-vault/sessions": 1000 }; // Infisical hangs on prj-a's session request
+  const a1 = h.runHook("agent.open.before", { request: openRequest({ agentId: "a1" }) });
+  await settle(50);
+  const t0 = Date.now();
+  const revoke = h.rpc("agent-vault.revoke", { projectId: "prj-a" }).then((r: unknown) => ({ r, ms: Date.now() - t0 }));
+  await settle(50);
+  // prj-b has a valid session; it needs no Infisical call.
+  const b2 = await h.runHook("agent.open.before", { request: openRequest({ agentId: "b2", workspaceId: "ws-b" }) });
+  assert.ok(b2, `prj-b got no session: ${logs.filter((l) => l.includes("ws-b")).join("; ")}`);
+  assert.equal(await a1, undefined, "prj-a's start ran out of time");
+  const { r, ms } = await revoke;
+  assert.ok(ms >= 800, "the revoke waited for prj-a's session request");
+  assert.deepEqual(r, { revoked: 1, failed: 0 });
+  mock.delays = {};
+  assert.equal(mock.activeSessions().length, 1, "only prj-b's session is left");
+  await stop();
+});

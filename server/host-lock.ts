@@ -1,6 +1,6 @@
 /**
  * The host-level lock around sessions. Launches hold it shared; changes that must not interleave
- * with them (connection change, credential change, panel revoke, stop) hold it exclusively. An
+ * with them (connection change, credential change, stop) hold it exclusively. An
  * exclusive holder waits for every shared lease to end and keeps new ones out until it is done;
  * exclusive holders run one after another, in the order they asked. Waiters are served in order,
  * so a waiting exclusive holder is not overtaken by later launches.

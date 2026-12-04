@@ -534,8 +534,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   });
 
   server.handle(revokeRpc, async ({ projectId }) => {
-    // Exclusively: sessions of the project being fetched now are revoked too.
-    const r = await lock.exclusive(() => manager.revokeProject(projectId, "revoked from the panel"));
+    // In the project's turn: sessions of the project being fetched now are revoked too, and
+    // launches of other projects go on.
+    const r = await manager.revokeProject(projectId, "revoked from the panel");
     log(`revoked ${r.revoked} session(s) of project ${projectId} on request`);
     return r;
   });
