@@ -87,7 +87,7 @@ export function BundlePicker({
         key={`${key}/${service.name}`}
         label={service.name}
         hint={
-          conflicts.length > 0
+          conflicts[0]
             ? `Shares ${conflicts[0].keys.join(", ")} with ${conflicts.map((c) => c.b).join(", ")}; one session cannot hold both`
             : through.length > 0
               ? `Comes with the whole bundle ${through.join(", ")}. Switching it off picks the rest of that bundle one by one.`

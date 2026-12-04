@@ -103,15 +103,16 @@ export async function runConnectionTest(
       return { value: list, detail: `Read the services of project ${settings.projectId}.` };
     });
 
-    await step("services", async () => {
-      if (services.length === 0) {
+    const probe = await step("services", async () => {
+      const [first] = services;
+      if (!first) {
         throw new Error(
           "The identity has no services. Grant it an access bundle that holds http or mcp services in the Agent Vault project.",
         );
       }
       const names = services.map((s) => s.name);
       const shown = names.slice(0, 8).join(", ") + (names.length > 8 ? ", …" : "");
-      return { value: null, detail: `${names.length} service(s): ${shown}` };
+      return { value: first.name, detail: `${names.length} service(s): ${shown}` };
     });
 
     await step("proxy", async () => {
@@ -121,8 +122,8 @@ export async function runConnectionTest(
     });
 
     await step("session", async () => {
-      await probeSession(api, services[0].name, deps.hostId, signal);
-      return { value: null, detail: `Fetched a session for ${services[0].name} and revoked it right away.` };
+      await probeSession(api, probe, deps.hostId, signal);
+      return { value: null, detail: `Fetched a session for ${probe} and revoked it right away.` };
     });
   } catch (error) {
     if (!(error instanceof StepFailure)) throw error;

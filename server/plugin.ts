@@ -543,17 +543,23 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
 
   server.handle(restartRpc, async ({ projectId }, { paseo }) => {
     const agents = manager.staleAgents(projectId);
-    const results = await Promise.allSettled(agents.map((id) => paseo.agents.ref(id).reload()));
-    let failed = 0;
-    results.forEach((r, i) => {
-      if (r.status === "rejected") {
-        failed++;
-        // Keep agents that failed for a passing reason, so the card stays.
-        if (/not found|unknown agent|archived/i.test((r.reason as Error)?.message ?? "")) {
-          manager.untrackAgent(agents[i]);
+    const failures = await Promise.all(
+      agents.map(async (id) => {
+        try {
+          await paseo.agents.ref(id).reload();
+          return null;
+        } catch (reason) {
+          return { id, reason };
         }
-      }
-    });
+      }),
+    );
+    let failed = 0;
+    for (const f of failures) {
+      if (!f) continue;
+      failed++;
+      // Keep agents that failed for a passing reason, so the card stays.
+      if (/not found|unknown agent|archived/i.test((f.reason as Error)?.message ?? "")) manager.untrackAgent(f.id);
+    }
     manager.clearStaleTerminals(projectId);
     return { reloaded: agents.length - failed, failed };
   });

@@ -458,25 +458,30 @@ export class SessionManager {
   async flushRevokeQueue(ids?: string[], signal?: AbortSignal): Promise<{ revoked: number; failed: number }> {
     const queued = [...this.revokeQueue.values()];
     if (queued.length === 0) return { revoked: ids?.length ?? 0, failed: 0 };
-    const results = await Promise.allSettled(
+    const results = await Promise.all(
       queued.map(async (s) => {
-        if (s.activeUntil !== null && s.activeUntil <= this.now()) return;
-        await s.api.revokeSession(s.id, signal ?? timeoutSignal(MINT_TIMEOUT_MS));
+        try {
+          if (s.activeUntil === null || s.activeUntil > this.now()) {
+            await s.api.revokeSession(s.id, signal ?? timeoutSignal(MINT_TIMEOUT_MS));
+          }
+          return { id: s.id, error: null };
+        } catch (error) {
+          return { id: s.id, error: error as Error };
+        }
       }),
     );
     const counted = new Set(ids ?? queued.map((s) => s.id));
     let revoked = 0;
     let failed = 0;
-    results.forEach((r, i) => {
-      const id = queued[i].id;
-      if (r.status === "fulfilled") {
+    for (const { id, error } of results) {
+      if (!error) {
         this.revokeQueue.delete(id);
         if (counted.has(id)) revoked++;
       } else {
         if (counted.has(id)) failed++;
-        this.log(`could not revoke a session: ${(r.reason as Error).message}`);
+        this.log(`could not revoke a session: ${error.message}`);
       }
-    });
+    }
     // Sessions already revoked by an earlier flush count as revoked.
     for (const id of counted) if (!queued.some((s) => s.id === id)) revoked++;
     return { revoked, failed };

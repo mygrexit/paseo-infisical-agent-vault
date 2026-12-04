@@ -306,7 +306,7 @@ export class InfisicalClient {
 }
 
 function describe(method: string, path: string): string {
-  const clean = path.split("?")[0].replace(/\/sessions\/[^/]+\/revoke$/, "/sessions/…/revoke");
+  const clean = path.replace(/\?.*$/s, "").replace(/\/sessions\/[^/]+\/revoke$/, "/sessions/…/revoke");
   return `${method} ${clean}`;
 }
 

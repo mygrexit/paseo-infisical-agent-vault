@@ -259,14 +259,14 @@ async function main(): Promise<void> {
         else fail("host conflict", `expected ServiceHostConflict, got ${(error as Error).message}`);
       }
       // The plugin's answer to that: next to a single service, a bundle leaves the clashing member out.
-      const bundles = catalog.find((s) => s.name === conflict.b)?.bundles ?? [];
-      if (bundles.length === 0) {
+      const bundle = catalog.find((s) => s.name === conflict.b)?.bundles[0];
+      if (bundle === undefined) {
         skip("left out", `${conflict.b} is in no bundle`);
       } else {
-        const result = expandEntries([conflict.a, bundleEntry(bundles[0])], catalog);
+        const result = expandEntries([conflict.a, bundleEntry(bundle)], catalog);
         if (result.leftOut.some((l) => l.service === conflict.b)) {
-          pass("left out", `bundle ${bundles[0]} next to ${conflict.a} leaves ${conflict.b} out`);
-        } else fail("left out", `bundle ${bundles[0]} next to ${conflict.a} still brings ${conflict.b}`);
+          pass("left out", `bundle ${bundle} next to ${conflict.a} leaves ${conflict.b} out`);
+        } else fail("left out", `bundle ${bundle} next to ${conflict.a} still brings ${conflict.b}`);
       }
     }
   } finally {

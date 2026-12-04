@@ -63,8 +63,9 @@ export class HostLock {
   }
 
   private pump(): void {
-    while (!this.exclusiveHeld && this.waiting.length > 0) {
+    while (!this.exclusiveHeld) {
       const head = this.waiting[0];
+      if (!head) return;
       if (head.exclusive) {
         if (this.holders > 0) return;
         this.waiting.shift();

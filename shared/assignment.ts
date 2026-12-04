@@ -62,8 +62,8 @@ export function expandEntries(entries: readonly string[], catalog: readonly List
     if (members.length === 0) dropped.push(entry);
     for (const member of members) {
       if (has(member.name)) continue;
-      const clash = conflictsWith(member, chosen);
-      if (clash.length > 0) leftOut.push({ service: member.name, bundle, with: clash[0].b, keys: clash[0].keys });
+      const [clash] = conflictsWith(member, chosen);
+      if (clash) leftOut.push({ service: member.name, bundle, with: clash.b, keys: clash.keys });
       else chosen.push(member);
     }
   }

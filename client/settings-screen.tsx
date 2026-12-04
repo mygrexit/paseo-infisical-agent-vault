@@ -429,7 +429,7 @@ function HostSettings({ theme, host }: PluginSurfaceProps) {
               <SettingsAction
                 key={id}
                 label={id}
-                hint={values.assignments[id].length ? values.assignments[id].map(entryLabel).join(", ") : "No services"}
+                hint={values.assignments[id]?.map(entryLabel).join(", ") || "No services"}
                 actionLabel={removing === id ? "Removing..." : "Remove"}
                 disabled={removing !== null}
                 onPress={() => {
