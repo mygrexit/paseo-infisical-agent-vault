@@ -158,16 +158,16 @@ export class MockInfisical {
         }
       }
       const chosen = names.map((n) => this.services.find((s) => s.name === n)!);
-      for (let i = 0; i < chosen.length; i++) {
-        for (let j = i + 1; j < chosen.length; j++) {
-          const a = chosen[i].hostPattern.split(",").map((h) => h.trim().toLowerCase());
-          const b = chosen[j].hostPattern.split(",").map((h) => h.trim().toLowerCase());
+      for (const [i, one] of chosen.entries()) {
+        for (const other of chosen.slice(i + 1)) {
+          const a = one.hostPattern.split(",").map((h) => h.trim().toLowerCase());
+          const b = other.hostPattern.split(",").map((h) => h.trim().toLowerCase());
           const shared = a.filter((h) => b.includes(h));
           if (shared.length) {
             return fail(
               400,
               "ServiceHostConflict",
-              `The services '${chosen[i].name}' and '${chosen[j].name}' both cover ${shared.join(", ")}:443, so one session can't carry both. Leave one of them out.`,
+              `The services '${one.name}' and '${other.name}' both cover ${shared.join(", ")}:443, so one session can't carry both. Leave one of them out.`,
             );
           }
         }

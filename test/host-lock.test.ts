@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { HostLock, LeaseEndedError, LockWaitAbortedError, SerialQueue } from "../server/host-lock";
 import { SharedRead } from "../server/shared-read";
+import { nth } from "./harness";
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -78,13 +79,13 @@ test("shared read: latest() never joins a read that began before it; reads never
   const fresh = read.latest();
   const fresh2 = read.latest();
   assert.equal(started, 1);
-  releases[0]();
+  nth(releases, 0)();
   assert.equal(await first, 1);
   assert.equal(await joined, 1);
   await tick();
   assert.equal(started, 2, "the queued read began after the first ended");
   assert.equal(read.busy, true);
-  releases[1]();
+  nth(releases, 1)();
   assert.equal(await fresh, 2);
   assert.equal(await fresh2, 2, "asked while queued: shares the queued read");
   await read.settled();

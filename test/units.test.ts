@@ -10,6 +10,7 @@ import {
   proxyUrlProblem,
   settingsSchema,
 } from "../shared/settings";
+import { nth } from "./harness";
 
 test("host keys: default port, comma list, case, trailing dot, ipv6", () => {
   assert.deepEqual(hostKeys("API.github.com"), ["api.github.com:443"]);
@@ -26,7 +27,7 @@ test("conflicts only on identical host:port keys", () => {
     { name: "b", hostPattern: "postman-echo.com" },
     { name: "w", hostPattern: "*.httpbin.org" },
     { name: "p", hostPattern: "httpbin.org:8443" },
-  ];
+  ] as const;
   const conflicts = findConflicts(services);
   assert.equal(conflicts.length, 1);
   assert.deepEqual(conflicts[0], { a: "a", b: "a2", keys: ["httpbin.org:443"] });
@@ -203,7 +204,7 @@ test("review: a bundle member that clashes with a chosen service is left out, no
   const r = expandEntries(["bundle:one", "c"], catalog);
   assert.deepEqual(r.services, ["c", "e"]);
   assert.deepEqual(r.leftOut, [{ service: "d", bundle: "one", with: "c", keys: ["api.example:443"] }]);
-  assert.match(describeLeftOut(r.leftOut[0]), /d \(bundle one\) is left out: it shares api.example:443 with c/);
+  assert.match(describeLeftOut(nth(r.leftOut, 0)), /d \(bundle one\) is left out: it shares api.example:443 with c/);
 });
 
 test("a left-out service can be taken instead of the one it clashes with", async () => {

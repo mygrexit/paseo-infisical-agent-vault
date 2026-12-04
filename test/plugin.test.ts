@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createPlugin } from "../server/plugin";
 import { InfisicalClient, InfisicalError, forgetRefusedLogins } from "../server/infisical";
 import { CLIENT_ID, CLIENT_SECRET, MockInfisical, PROJECT_ID } from "./mock-infisical";
-import { createHarness, openRequest, settle } from "./harness";
+import { createHarness, nth, openRequest, settle } from "./harness";
 
 let mock: MockInfisical;
 
@@ -48,7 +48,9 @@ function start(settings: Record<string, unknown> = {}, extra: Record<string, unk
 }
 
 function tokenOf(env: Record<string, string>): string {
-  return /x-agent-vault:([^@]+)@/.exec(env.AGENT_VAULT_PROXY)![1];
+  const token = /x-agent-vault:([^@]+)@/.exec(env.AGENT_VAULT_PROXY ?? "")?.[1];
+  assert.ok(token, "AGENT_VAULT_PROXY carries a token");
+  return token;
 }
 
 test("client: pagination, relogin on 401, errors carry Infisical's code but no secret", async () => {
@@ -102,7 +104,7 @@ test("agent open gets a session for exactly the project's services; reuse gives 
   assert.match(out.env.AGENT_VAULT_PROXY, /^http:\/\/x-agent-vault:agv_[^@]+@vault\.internal:17323$/);
   assert.equal(out.env.AGENT_VAULT_CA_FILE, "/etc/agent-vault/ca.pem");
   assert.equal(mock.sessions.length, 1);
-  const s = mock.sessions[0];
+  const s = nth(mock.sessions, 0);
   assert.deepEqual(s.services.sort(), ["test-a", "test-b"]);
   assert.equal(s.metadata.app, "paseo");
   assert.equal(s.metadata["paseo-host"], "testhost-1234");
@@ -150,7 +152,7 @@ test("dropped services are filtered and reported; conflicts are refused", async 
   const { h, stop } = start({ assignments: { "prj-a": ["gone", "test-b"], "prj-b": ["test-a", "test-a2"] } });
   await settle();
   const out = await h.runHook("agent.open.before", { request: openRequest() });
-  assert.deepEqual(mock.sessions[0].services, ["test-b"]);
+  assert.deepEqual(nth(mock.sessions, 0).services, ["test-b"]);
   assert.ok(out.env.AGENT_VAULT_PROXY);
   const status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
   assert.deepEqual(status.dropped, ["gone"]);
@@ -220,7 +222,7 @@ test("renewal after half the lifetime; old session stays until it expires", asyn
   const renewed = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a4" }) });
   assert.notEqual(tokenOf(renewed.env), tokenOf(first.env));
   assert.equal(mock.sessions.length, 2);
-  assert.equal(mock.sessions[0].revokedAt, null, "the older session is not revoked");
+  assert.equal(nth(mock.sessions, 0).revokedAt, null, "the older session is not revoked");
   let status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
   assert.equal(status.restartNeeded, null);
   now += 12 * 3_600_000; // the first session has expired by now
@@ -251,7 +253,7 @@ test("changing the assignment revokes, flags restart, and the next start gets th
   assert.deepEqual(h.reloaded, ["a1"]);
   // Paseo reruns the open hook on reload:
   const reopened = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a1", reason: "refresh" }) });
-  const latest = mock.sessions[mock.sessions.length - 1];
+  const latest = nth(mock.sessions, -1);
   assert.deepEqual(latest.services.sort(), ["test-a", "test-b"]);
   assert.equal(tokenOf(reopened.env), latest.token);
   const after = await h.rpc("agent-vault.status", { projectId: "prj-a" });
@@ -278,14 +280,14 @@ test("revoke button, stop and leftover cleanup", async () => {
   await client.createSession({ services: ["test-b"], ttl: "24h", label: "other", metadata: { app: "paseo", "paseo-host": "otherhost" } });
   const { h, stop, logs } = start({ defaultServices: ["test-b"] });
   await settle(200);
-  assert.ok(mock.sessions[0].revokedAt, "own leftover revoked");
-  assert.equal(mock.sessions[1].revokedAt, null, "other host's session kept");
+  assert.ok(nth(mock.sessions, 0).revokedAt, "own leftover revoked");
+  assert.equal(nth(mock.sessions, 1).revokedAt, null, "other host's session kept");
   assert.ok(logs.some((l) => /left over/.test(l)));
 
   await h.runHook("agent.open.before", { request: openRequest() });
   const r = await h.rpc("agent-vault.revoke", { projectId: "prj-a" });
   assert.deepEqual(r, { revoked: 1, failed: 0 });
-  assert.ok(mock.sessions[2].revokedAt);
+  assert.ok(nth(mock.sessions, 2).revokedAt);
   await h.runHook("agent.open.before", { request: openRequest({ agentId: "x" }) });
   await h.runHook("agent.open.before", { request: openRequest({ agentId: "y", workspaceId: "ws-b" }) });
   assert.equal(mock.activeSessions().length, 3);
@@ -300,7 +302,7 @@ test("changing the connection revokes everything with the old one", async () => 
   await h.runHook("agent.open.before", { request: openRequest() });
   h.setSettings({ projectId: "11111111-0000-4000-8000-000000000000" });
   await settle(150);
-  assert.ok(mock.sessions[0].revokedAt);
+  assert.ok(nth(mock.sessions, 0).revokedAt);
   await stop();
 });
 
@@ -332,7 +334,7 @@ test("no token in logs, status or settings", async () => {
   mock.failAll = 500;
   await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-b" }) });
   mock.failAll = null;
-  const token = mock.sessions[0].token;
+  const token = nth(mock.sessions, 0).token;
   const status = JSON.stringify(await h.rpc("agent-vault.status", { projectId: "prj-a" }));
   const catalog = JSON.stringify(await h.rpc("agent-vault.catalog", {}));
   for (const text of [logs.join("\n"), status, catalog, JSON.stringify(h.settings())]) {
@@ -410,7 +412,7 @@ test("review: a service granted again joins the next session", async () => {
   const { h, stop } = start({ defaultServices: ["test-b", "test-c"] });
   await settle();
   const first = await h.runHook("agent.open.before", { request: openRequest() });
-  assert.deepEqual(mock.sessions[0].services, ["test-b"]);
+  assert.deepEqual(nth(mock.sessions, 0).services, ["test-b"]);
   mock.services.push({ name: "test-c", hostPattern: "example.org" });
   await h.rpc("agent-vault.catalog", { refresh: true });
   const second = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
@@ -418,7 +420,7 @@ test("review: a service granted again joins the next session", async () => {
   await settle(100);
   const third = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a3" }) });
   assert.notDeepEqual(third.env, first.env);
-  assert.deepEqual(mock.sessions[1].services.sort(), ["test-b", "test-c"]);
+  assert.deepEqual(nth(mock.sessions, 1).services.sort(), ["test-b", "test-c"]);
   await stop();
 });
 
@@ -427,7 +429,7 @@ test("review: project names are cleaned before they reach Infisical", async () =
   h.workspaces.set("ws-emoji", { id: "ws-emoji", projectId: "prj-e", projectDisplayName: "👩‍💻\tTools " });
   await settle();
   await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-emoji" }) });
-  const s = mock.sessions[0];
+  const s = nth(mock.sessions, 0);
   assert.equal(s.metadata["paseo-project-name"], "👩 💻 Tools");
   assert.equal(s.label, "paseo 👩 💻 Tools");
   await stop();
@@ -478,7 +480,7 @@ test("bundles: a whole bundle gets its services and follows the bundle", async (
   const { h, stop } = start({ assignments: { "prj-b": ["bundle:bundle-b"] } });
   const open = async () => (await h.runHook("agent.open.before", { request: openRequest({ workspaceId: "ws-b" }) })).env;
   await open();
-  assert.deepEqual(mock.activeSessions()[0].services.sort(), ["test-a2", "test-b"]);
+  assert.deepEqual(nth(mock.activeSessions(), 0).services.sort(), ["test-a2", "test-b"]);
 
   // The bundle gains a service in Infisical: the next start after a catalog read gets it.
   mock.services.push({ name: "test-c", hostPattern: "example.org", bundles: ["bundle-b"] });
@@ -498,7 +500,7 @@ test("bundles: a bundle no longer granted is reported as dropped", async () => {
   const status = await h.rpc("agent-vault.status", { projectId: "prj-b" });
   assert.deepEqual(status.dropped, ["bundle:gone"]);
   assert.deepEqual(status.usable, ["test-b"]);
-  assert.deepEqual(mock.activeSessions()[0].services, ["test-b"]);
+  assert.deepEqual(nth(mock.activeSessions(), 0).services, ["test-b"]);
   await stop();
 });
 
@@ -603,15 +605,15 @@ test("hardening: a session holding a service taken out of the bundle is not hand
   const { h, stop } = start({ assignments: { "prj-a": ["bundle:bundle-b"] } });
   await settle(200);
   const first = await h.runHook("agent.open.before", { request: openRequest() });
-  assert.deepEqual(mock.sessions[0].services.sort(), ["test-a2", "test-b"]);
+  assert.deepEqual(nth(mock.sessions, 0).services.sort(), ["test-a2", "test-b"]);
   // test-b leaves bundle-b but stays granted through bundle-a.
   mock.services = mock.services.map((s) => (s.name === "test-b" ? { ...s, bundles: ["bundle-a"] } : s));
   await h.rpc("agent-vault.catalog", { refresh: true });
   const next = await h.runHook("agent.open.before", { request: openRequest({ agentId: "agent-2" }) });
   assert.notEqual(tokenOf(next.env), tokenOf(first.env));
   await settle(100);
-  assert.ok(mock.sessions[0].revokedAt, "the wider session was revoked");
-  assert.deepEqual(mock.sessions[1].services, ["test-a2"]);
+  assert.ok(nth(mock.sessions, 0).revokedAt, "the wider session was revoked");
+  assert.deepEqual(nth(mock.sessions, 1).services, ["test-a2"]);
   await stop();
 });
 
@@ -623,11 +625,11 @@ test("hardening: leftovers are looked for again after Infisical was down at star
   const { stop, logs } = start({ defaultServices: ["test-b"] }, { now: () => clock, pruneIntervalMs: 20 });
   await settle(150);
   assert.ok(logs.some((l) => /could not check for leftover/.test(l)));
-  assert.equal(mock.sessions[0].revokedAt, null);
+  assert.equal(nth(mock.sessions, 0).revokedAt, null);
   mock.failAll = null;
   clock += 6 * 60_000;
   await settle(200);
-  assert.ok(mock.sessions[0].revokedAt, "revoked on the retry");
+  assert.ok(nth(mock.sessions, 0).revokedAt, "revoked on the retry");
   await stop();
 });
 
@@ -755,10 +757,10 @@ test("review 2: a session request without an answer is looked for later", async 
   assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
   mock.failAll = null;
   await settle(100);
-  assert.equal(mock.sessions[0].revokedAt, null, "not at once");
+  assert.equal(nth(mock.sessions, 0).revokedAt, null, "not at once");
   clock += 6 * 60_000;
   await settle(200);
-  assert.ok(mock.sessions[0].revokedAt, "revoked by the later check");
+  assert.ok(nth(mock.sessions, 0).revokedAt, "revoked by the later check");
   await stop();
 });
 

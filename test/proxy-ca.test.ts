@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { createPlugin } from "../server/plugin";
 import { forgetRefusedLogins } from "../server/infisical";
 import { MockInfisical } from "./mock-infisical";
-import { createHarness, openRequest, settle } from "./harness";
+import { createHarness, nth, openRequest, settle } from "./harness";
 
 const CA_A = readFileSync(join(import.meta.dirname, "fixtures/ca-a.pem"), "utf8");
 const CA_B = readFileSync(join(import.meta.dirname, "fixtures/ca-b.pem"), "utf8");
@@ -163,9 +163,9 @@ test("review: a CA from a proxy that is no longer configured is dropped", async 
   const a = store.refresh("http://a:1");
   current = "http://b:1";
   const b = store.refresh("http://b:1");
-  releases[1]();
+  nth(releases, 1)();
   await b;
-  releases[0]();
+  nth(releases, 0)();
   await a;
   assert.equal(store.pathFor("http://b:1"), join(dir, "proxy-ca.pem"));
   assert.equal(store.pathFor("http://a:1"), "");

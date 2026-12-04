@@ -8,7 +8,7 @@ import { expandEntries } from "../shared/assignment";
 import { hostKeys } from "../shared/hosts";
 import { assignedServices, type Settings } from "../shared/settings";
 import { CLIENT_ID, CLIENT_SECRET, MockInfisical, PROJECT_ID } from "./mock-infisical";
-import { createHarness, openRequest } from "./harness";
+import { createHarness, must, nth, openRequest } from "./harness";
 
 /*
  * A model of the session lifecycle, used by test/session.model.test.ts to check these invariants
@@ -487,7 +487,7 @@ export class World {
   private publishCatalog(): void {
     const services: CatalogEntry[] = [...this.bundles]
       .filter(([, b]) => b.size > 0)
-      .map(([name, b]) => ({ name, hostPattern: SERVICE_HOSTS[name], bundles: [...b].sort() }));
+      .map(([name, b]) => ({ name, hostPattern: must(SERVICE_HOSTS, name), bundles: [...b].sort() }));
     for (const m of Object.values(this.mocks)) {
       m.services = services.map((s) => ({ name: s.name, hostPattern: s.hostPattern, bundles: [...s.bundles] }));
     }
@@ -507,7 +507,7 @@ export class World {
       this.ops.push({
         label: `connection #${k} replacing the ones before`,
         kind: "connection",
-        start: this.apis[k - 1].retired ?? this.tick(),
+        start: nth(this.apis, k - 1).retired ?? this.tick(),
         end: null,
         scope: (x) => x.conn < k,
         counts: true,
@@ -550,7 +550,8 @@ export class World {
           : method === "POST"
             ? "create session"
             : "list sessions";
-    const target = revokeMatch ? this.sessions.find((x) => x.id === decodeURIComponent(revokeMatch[1])) : undefined;
+    const revokedId = revokeMatch?.[1];
+    const target = revokedId ? this.sessions.find((x) => x.id === decodeURIComponent(revokedId)) : undefined;
     const label = `conn #${api.k} (${api.mock}) ${kind}${target ? ` of session #${target.n}` : ""}`;
     if (target) target.revokeAsked ??= asked;
     await this.pacer.gate(`-> ${label}`);
@@ -593,7 +594,8 @@ export class World {
         token: body.session.token,
         mock: api.mock,
         conn: api.k,
-        project: sent.metadata["paseo-project"],
+        // A request without it gets a project no launch has, so S2 reports it.
+        project: sent.metadata["paseo-project"] ?? "(none)",
         services: body.session.services.map((x) => x.name).sort(),
         asked,
         created: at,
@@ -736,7 +738,7 @@ export class World {
         return;
       }
       case "untrusted": {
-        const projectId = WORKSPACES[e.ws];
+        const projectId = must(WORKSPACES, e.ws);
         this.h.workspaces.set(e.ws, { id: e.ws, projectId, projectDisplayName: projectId.toUpperCase() });
         const spans = this.untrustedSpans.get(e.ws) ?? [];
         if (!spans.some((s) => s.to === null)) spans.push({ from: this.tick(), to: null });
@@ -803,7 +805,7 @@ export class World {
       event: index,
       kind,
       ws,
-      project: WORKSPACES[ws],
+      project: must(WORKSPACES, ws),
       start: this.tick(),
       end: null,
       env: null,
@@ -844,8 +846,8 @@ export class World {
   }
 
   private tokenOf(env: Record<string, string>): string | null {
-    const m = /x-agent-vault:([^@]+)@/.exec(env.AGENT_VAULT_PROXY ?? "");
-    return m ? decodeURIComponent(m[1]) : null;
+    const token = /x-agent-vault:([^@]+)@/.exec(env.AGENT_VAULT_PROXY ?? "")?.[1];
+    return token === undefined ? null : decodeURIComponent(token);
   }
 
   /** Launches that got a session, with that session. */
@@ -855,10 +857,15 @@ export class World {
       .map((l) => ({ l, s: this.sessionByToken(this.tokenOf(l.env!) ?? "") }));
   }
 
+  /** The connection a session record names. */
+  private api(k: number): ApiRec {
+    return nth(this.apis, k);
+  }
+
   /** The settings that were current at `tick`. */
   private historyAt(tick: number): number {
     let i = 0;
-    while (i + 1 < this.history.length && this.history[i + 1].tick <= tick) i++;
+    while ((this.history[i + 1]?.tick ?? Infinity) <= tick) i++;
     return i;
   }
 
@@ -954,7 +961,7 @@ export class World {
           (o.kind === "revoke" ? o.label.includes(`panel revoke of ${s.project}`) : o.kind !== "connection"),
       );
       // Settings for another connection saved meanwhile: its change revokes everything.
-      const api = this.apis[s.conn];
+      const api = this.api(s.conn);
       const moved = this.history.some(
         (h) => h.tick > api.made && h.tick <= at && connectionKey(h.values) !== connectionKey(api.settings),
       );
@@ -1011,12 +1018,13 @@ export class World {
     const first = await this.probe(settle);
     const second = await this.probe(settle);
     const out: Violation[] = [];
-    for (let i = 0; i < first.length; i++) {
-      const old = first[i].env ? this.sessionByToken(this.tokenOf(first[i].env!) ?? "") : undefined;
+    for (const [i, before] of first.entries()) {
+      const after = nth(second, i);
+      const old = before.env ? this.sessionByToken(this.tokenOf(before.env) ?? "") : undefined;
       if (!old || old.asked > jump) continue;
-      const next = second[i].env ? this.sessionByToken(this.tokenOf(second[i].env!) ?? "") : undefined;
+      const next = after.env ? this.sessionByToken(this.tokenOf(after.env) ?? "") : undefined;
       if (next && next.asked > jump) continue;
-      const project = first[i].project;
+      const project = before.project;
       const status = (await this.h.rpc("agent-vault.status", { projectId: project })) as {
         lastError: { at: string } | null;
       };
@@ -1024,7 +1032,7 @@ export class World {
       if (status.lastError && Date.parse(status.lastError.at) >= jumpClock) continue;
       out.push({
         inv: "S5-renew",
-        message: `${project}: session #${old.n} is past half its lifetime, yet no renewal was tried (launch #${second[i].n} got ${next ? `session #${next.n}` : "no session"})`,
+        message: `${project}: session #${old.n} is past half its lifetime, yet no renewal was tried (launch #${after.n} got ${next ? `session #${next.n}` : "no session"})`,
       });
     }
     return out;
@@ -1041,14 +1049,13 @@ export class World {
         out.push({ inv: "S2", message: `launch #${l.n} in ${l.project} got session #${s.n} of ${s.project}` });
         continue;
       }
-      const api = this.apis[s.conn];
-      const key = connectionKey(api.settings);
+      const key = connectionKey(this.api(s.conn).settings);
       const keys = [...new Set(s.services.flatMap((n) => hostKeys(SERVICE_HOSTS[n])))].sort();
       let match = false;
       // Any settings saved before the launch ended with the connection's Infisical, project and
       // credential files will do; whether they were the latest is S2-latest.
-      for (let j = 0; j < this.history.length && this.history[j].tick <= l.end!; j++) {
-        const v = this.history[j].values;
+      for (const { tick, values: v } of this.history) {
+        if (tick > l.end!) break;
         if (connectionKey(v) !== key) continue;
         let expected: Record<string, string>;
         try {
@@ -1091,7 +1098,7 @@ export class World {
     for (const l of probes) {
       const s = l.env ? this.sessionByToken(this.tokenOf(l.env) ?? "") : undefined;
       if (!s) continue;
-      const api = this.apis[s.conn];
+      const api = this.api(s.conn);
       if (connectionKey(api.settings) !== connectionKey(latest)) {
         out.push({
           inv: "S2-latest",
@@ -1123,7 +1130,7 @@ export class World {
       if (!refresh) continue;
       // Any assignment that was current while the launch ran.
       const settings = [
-        this.history[this.historyAt(l.start)].values,
+        nth(this.history, this.historyAt(l.start)).values,
         ...this.history.filter((h) => h.tick > l.start && h.tick <= l.end!).map((h) => h.values),
       ];
       const fits = (list: Settings[], catalogs: CatalogEntry[][]) =>
@@ -1357,9 +1364,9 @@ export class ManualPacer implements Pacer {
   }
 
   release(pattern: RegExp): void {
-    const i = this.holds.findIndex((h) => h.pattern.source === pattern.source);
-    if (i < 0) return;
-    const [hold] = this.holds.splice(i, 1);
+    const hold = this.holds.find((h) => h.pattern.source === pattern.source);
+    if (!hold) return;
+    this.holds.splice(this.holds.indexOf(hold), 1);
     for (const w of hold.waiting) w();
   }
 }
