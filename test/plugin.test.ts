@@ -1115,3 +1115,60 @@ test("review 3: a stop held up past its time still revokes once the starts under
   await settle(200);
   assert.equal(mock.activeSessions().length, 0, "revoked once the start ended");
 });
+
+test("final review: a session kept for entries written another way is revoked when a service leaves the bundle", async () => {
+  mock.services = [
+    { name: "svc-one", hostPattern: "one.example", bundles: ["b"] },
+    { name: "svc-two", hostPattern: "two.example", bundles: ["b", "c"] },
+  ];
+  const { h, stop, logs } = start({ assignments: { "prj-a": ["svc-one", "svc-two"] } });
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest() });
+  const [first] = mock.activeSessions();
+  assert.deepEqual(first?.services, ["svc-one", "svc-two"]);
+  // The same services, written as the whole bundle: the session stays.
+  h.setSettings({ assignments: { "prj-a": ["bundle:b"] } });
+  await settle(150);
+  assert.equal(first?.revokedAt, null, "kept: it has what the assignment reaches");
+  // svc-two leaves bundle b; the panel reads the list again. No launch in between.
+  mock.services = [
+    { name: "svc-one", hostPattern: "one.example", bundles: ["b"] },
+    { name: "svc-two", hostPattern: "two.example", bundles: ["c"] },
+  ];
+  await h.rpc("agent-vault.catalog", { refresh: true });
+  await settle(150);
+  assert.notEqual(first?.revokedAt, null, "the session holding svc-two is revoked");
+  assert.ok(logs.some((l) => /a service left the assignment of project prj-a; revoked 1/.test(l)));
+  await stop();
+});
+
+test("final review: an older session agents still use is checked against the assignment as it is now", async () => {
+  let now = Date.now();
+  mock.now = () => now;
+  mock.services = [
+    { name: "svc-one", hostPattern: "one.example", bundles: ["b"] },
+    { name: "svc-two", hostPattern: "two.example", bundles: ["b", "c"] },
+  ];
+  const { h, stop } = start({ assignments: { "prj-a": ["svc-one", "svc-two"] }, sessionTtlHours: 24 }, { now: () => now });
+  await settle();
+  const older = tokenOf((await h.runHook("agent.open.before", { request: openRequest({ agentId: "old" }) })).env);
+  now += 13 * 3_600_000; // past half its lifetime
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "x" }) }); // starts the renewal
+  await settle(150);
+  const renewed = tokenOf((await h.runHook("agent.open.before", { request: openRequest({ agentId: "new" }) })).env);
+  assert.notEqual(renewed, older);
+  assert.equal(mock.activeSessions().length, 2, "the older one stays until it expires");
+  h.setSettings({ assignments: { "prj-a": ["bundle:b"] } }); // the same services
+  await settle(150);
+  await h.runHook("agent.open.before", { request: openRequest({ agentId: "y" }) });
+  mock.services = [
+    { name: "svc-one", hostPattern: "one.example", bundles: ["b"] },
+    { name: "svc-two", hostPattern: "two.example", bundles: ["c"] },
+  ];
+  await h.rpc("agent-vault.catalog", { refresh: true });
+  await settle(200);
+  const bySecret = (t: string) => mock.sessions.find((s) => s.token === decodeURIComponent(t));
+  assert.notEqual(bySecret(renewed)?.revokedAt, null, "the current session is revoked");
+  assert.notEqual(bySecret(older)?.revokedAt, null, "the older session is revoked too");
+  await stop();
+});

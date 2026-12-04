@@ -19,6 +19,7 @@ import {
   type ConnectionTestResult,
 } from "../shared/rpc";
 import {
+  assignedServices,
   gitUrlProblem,
   infisicalUrlProblem,
   missingConnectionSettings,
@@ -38,7 +39,7 @@ import { InfisicalClient } from "./infisical";
 import { LeftoverChecks } from "./leftovers";
 import { HostLock, SerialQueue } from "./host-lock";
 import { fetchProxyCa, ProxyCaStore, type FetchedCa } from "./proxy-ca";
-import { SessionManager, VaultUnavailableError, type LiveSession, type VaultApi } from "./sessions";
+import { sameList, SessionManager, VaultUnavailableError, type LiveSession, type VaultApi } from "./sessions";
 import { UntrustedStore } from "./untrusted-store";
 
 const HOOK_BUDGET_MS = 10_000;
@@ -221,9 +222,14 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
    * in the meantime stays.
    */
   function applyOrdinary(next: Settings): void {
+    const before = connection!.settings;
     connection = makeConnection(next, connection!.vault, connection!.key);
+    // Projects whose entries this change rewrote; in the others, only a session holding a service
+    // the assignment no longer reaches can go.
+    const touched = (projectId: string) =>
+      !sameList(assignedServices(before, projectId), assignedServices(next, projectId));
     void manager
-      .revokeChanged("the assigned services changed")
+      .revokeChanged("the assigned services changed", touched)
       .then((list) => {
         for (const r of list) log(`assignment of project ${r.projectId} changed; revoked ${r.revoked} session(s)`);
       })

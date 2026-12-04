@@ -18,14 +18,16 @@ export interface Granted {
   connection: Connection;
 }
 
-/** A session this plugin holds. The token lives only here, in memory. */
+/**
+ * A session this plugin holds. The token lives only here, in memory. It records what was fetched,
+ * not the assignment it was fetched for: whether a session still fits is decided from the
+ * project's assignment and the catalog as they are when the decision is made.
+ */
 export interface LiveSession {
   id: string;
   token: string;
   projectId: string;
-  /** What was asked for (the assignment at the time), sorted. */
-  requested: string[];
-  /** The services asked for (what the entries reached), sorted. */
+  /** The services asked for (what the assignment reached when it was fetched), sorted. */
   minted: string[];
   /** What the session carries, sorted; Infisical may have given fewer than `minted`. */
   services: string[];
@@ -53,6 +55,12 @@ interface ProjectState {
   queue: SerialQueue;
   /** A renewal is queued or running. */
   renewing: boolean;
+  /**
+   * Assignment changes of this project whose turn has not come yet. Until it comes, a launch does
+   * not take a session that lacks exactly what the assignment now reaches, as the change may
+   * revoke it; it waits for its turn instead.
+   */
+  changes: number;
   lastError: { message: string; at: number } | null;
   dropped: string[];
   conflicts: string[];
@@ -133,8 +141,8 @@ export class SessionManager {
         const turn = this.decide(state, projectId, projectName, own);
         if (turn !== "wait") return turn;
         const connection = this.usable();
-        const requested = assignedServices(connection.settings, projectId);
-        return { session: await this.mint(connection, state, projectId, projectName, requested), connection };
+        const entries = assignedServices(connection.settings, projectId);
+        return { session: await this.mint(connection, state, projectId, projectName, entries), connection };
       }),
     );
   }
@@ -148,7 +156,7 @@ export class SessionManager {
   /**
    * What a launch gets with the connection as it is now: the current session if it fits, null
    * without services, or "wait" when a session must be fetched first. Synchronous, so the
-   * connection and the session it is checked against are read at one moment.
+   * connection, its catalog and the session they are checked against are read at one moment.
    */
   private decide(
     state: ProjectState,
@@ -157,34 +165,40 @@ export class SessionManager {
     lease: Lease,
   ): Granted | null | "wait" {
     const connection = this.usable();
-    const requested = assignedServices(connection.settings, projectId);
-    if (requested.length === 0) {
+    if (assignedServices(connection.settings, projectId).length === 0) {
       state.dropped = [];
       state.conflicts = [];
       return null;
     }
     const current = state.current;
-    if (!current || !this.fits(current, connection, requested)) return "wait";
-    // Another way of writing the same services, such as a whole bundle instead of its members.
-    if (!sameList(current.requested, requested)) current.requested = requested;
-    if (this.needsRenewal(current) || !this.matchesCatalog(current, connection.vault)) {
-      this.renew(state, projectId, projectName, lease);
-    }
+    const reach = this.reach(connection, projectId);
+    if (!current || reach === null || !this.fits(current, connection, reach)) return "wait";
+    // Exactly what the assignment reaches, however its entries are written.
+    const exact = sameList(current.minted, reach);
+    // An assignment change still to come in this project's turn may revoke it.
+    if (!exact && state.changes > 0) return "wait";
+    // Otherwise only the catalog differs (a whole bundle gained a service): a fetch in the
+    // background brings the rest for later launches.
+    if (this.needsRenewal(current) || !exact) this.renew(state, projectId, projectName, lease);
     return { session: current, connection };
   }
 
   /**
-   * The session can serve a launch with this connection: made by its client, live, holding
-   * nothing the assignment no longer reaches, and asked for with these entries or entries that
-   * reach exactly its services.
+   * What the project's assignment reaches with the connection's settings and its catalog as last
+   * read, sorted. Null before the catalog was first read: no session of this connection exists then.
    */
-  private fits(session: LiveSession, connection: Connection & { vault: Vault }, requested: string[]): boolean {
-    return (
-      session.api === connection.vault.api &&
-      this.isLive(session) &&
-      !this.holdsMore(session, connection.vault) &&
-      (sameList(session.requested, requested) || this.sameReach(session, requested, connection.vault))
-    );
+  private reach(connection: Connection & { vault: Vault }, projectId: string): string[] | null {
+    const snap = connection.vault.catalog.snapshot();
+    if (snap.fetchedAt === null) return null;
+    return expandEntries(assignedServices(connection.settings, projectId), snap.services).services;
+  }
+
+  /**
+   * The session can serve a launch with this connection: made by its client, live, and holding
+   * nothing the assignment no longer reaches.
+   */
+  private fits(session: LiveSession, connection: Connection & { vault: Vault }, reach: readonly string[]): boolean {
+    return session.api === connection.vault.api && this.isLive(session) && !holdsMore(session, reach);
   }
 
   /** Fetches a replacement in the background, in the project's turn; the current one carries on. */
@@ -196,18 +210,20 @@ export class SessionManager {
     state.queue
       .run(async () => {
         const connection = this.usable();
-        const requested = assignedServices(connection.settings, projectId);
+        const entries = assignedServices(connection.settings, projectId);
+        if (entries.length === 0) return;
         const current = state.current;
-        if (requested.length === 0) return;
+        const reach = this.reach(connection, projectId);
         if (
           current &&
-          this.fits(current, connection, requested) &&
+          reach !== null &&
+          this.fits(current, connection, reach) &&
           !this.needsRenewal(current) &&
-          this.matchesCatalog(current, connection.vault)
+          sameList(current.minted, reach)
         ) {
           return;
         }
-        await this.mint(connection, state, projectId, projectName, requested);
+        await this.mint(connection, state, projectId, projectName, entries);
       })
       .catch(() => undefined) // Recorded in lastError; the current session carries on.
       .finally(() => {
@@ -216,45 +232,16 @@ export class SessionManager {
       });
   }
 
-  /** True when `entries` reach exactly what the session was asked for, with the catalog as last read. */
-  private sameReach(session: LiveSession, entries: readonly string[], vault: Vault): boolean {
-    const snap = vault.catalog.snapshot();
-    if (snap.fetchedAt === null) return false;
-    return sameList(expandEntries(entries, snap.services).services, session.minted);
-  }
-
-  /**
-   * True when the catalog, as last read, no longer gives the session's entries one of its
-   * services: a service withdrawn, or one that left a whole bundle.
-   */
-  private holdsMore(session: LiveSession, vault: Vault): boolean {
-    const snap = vault.catalog.snapshot();
-    if (snap.fetchedAt === null) return false;
-    const reached = new Set(expandEntries(session.requested, snap.services).services);
-    return session.services.some((name) => !reached.has(name));
-  }
-
-  /**
-   * False when the session's entries, with the catalog as last read, reach other services than
-   * the session was asked for. Compared with what was asked for, not with what Infisical gave: a
-   * session Infisical gave fewer services is reported once, not fetched again at every launch.
-   */
-  private matchesCatalog(session: LiveSession, vault: Vault): boolean {
-    const snap = vault.catalog.snapshot();
-    if (snap.fetchedAt === null) return true;
-    return sameList(expandEntries(session.requested, snap.services).services, session.minted);
-  }
-
   /** Fetches a session with `connection`; runs in the project's turn. */
   private async mint(
     connection: Connection & { vault: Vault },
     state: ProjectState,
     projectId: string,
     projectName: string | null,
-    requested: string[],
+    entries: string[],
   ): Promise<LiveSession> {
     try {
-      const session = await this.create(connection, state, projectId, projectName, requested);
+      const session = await this.create(connection, state, projectId, projectName, entries);
       const missing = session.minted.filter((name) => !session.services.includes(name));
       state.lastError = null;
       if (missing.length > 0) {
@@ -274,7 +261,7 @@ export class SessionManager {
     state: ProjectState,
     projectId: string,
     projectName: string | null,
-    requested: string[],
+    entries: string[],
   ): Promise<LiveSession> {
     const { api, catalog: source } = connection.vault;
     let catalog;
@@ -284,7 +271,7 @@ export class SessionManager {
       throw new VaultUnavailableError(`Cannot read the service catalog: ${(error as Error).message}`);
     }
     const byName = new Map(catalog.map((s) => [s.name, s]));
-    const expanded = expandEntries(requested, catalog);
+    const expanded = expandEntries(entries, catalog);
     const chosen = expanded.services;
     state.dropped = expanded.dropped;
     // Only services chosen one by one can still clash; bundle members that would are left out.
@@ -332,7 +319,6 @@ export class SessionManager {
       id: created.id,
       token: created.token,
       projectId,
-      requested,
       minted: [...chosen].sort(),
       services,
       hostKeys: [...new Set(services.flatMap((n) => hostKeys(byName.get(n)?.hostPattern)))].sort(),
@@ -389,29 +375,55 @@ export class SessionManager {
   }
 
   /**
-   * Revokes, in each project's turn, the sessions whose assignment no longer matches the
-   * connection as it is when that turn comes (a later change may have put back what they fit). A
-   * session that already has exactly what the entries reach stays.
+   * After an assignment change: revokes, in each project's turn, the sessions that no longer fit
+   * the assignment as it is when that turn comes (a later change may have put back what they fit).
+   * In projects the change `touched`, a session must have exactly what the assignment reaches, so
+   * the next launch gets the new services; one that has the same services, written another way,
+   * stays. In the others, only sessions that hold a service the assignment no longer reaches go.
    */
-  async revokeChanged(reason: string): Promise<Array<{ projectId: string; revoked: number }>> {
-    return this.inEachTurn(reason, (projectId) => {
-      const connection = this.connection();
-      // Stopping: the stop revokes everything.
-      if (!connection) return () => false;
-      const vault = connection.vault;
-      const assigned = assignedServices(connection.settings, projectId);
-      return (s) => !sameList(s.requested, assigned) && !(vault && this.sameReach(s, assigned, vault));
+  async revokeChanged(
+    reason: string,
+    touched: (projectId: string) => boolean,
+  ): Promise<Array<{ projectId: string; revoked: number }>> {
+    const marked = new Set<string>();
+    for (const [projectId, state] of this.projects) {
+      if (!touched(projectId)) continue;
+      state.changes++;
+      marked.add(projectId);
+    }
+    return this.inEachTurn(reason, (projectId, state) => {
+      const changed = marked.has(projectId);
+      if (changed) state.changes--;
+      return this.misfits(projectId, changed);
     });
   }
 
   /**
-   * Revokes, in each project's turn, the sessions of `vault` that hold a service the catalog, as
-   * last read, no longer gives their entries, such as one taken out of a whole bundle.
+   * After a catalog read of `vault`: revokes, in each project's turn, the sessions of `vault` that
+   * hold a service the assignment no longer reaches with the catalog as last read, such as one
+   * taken out of a whole bundle.
    */
   revokeWider(vault: Vault): Promise<Array<{ projectId: string; revoked: number }>> {
-    return this.inEachTurn("a service was taken out of the assignment", () => (s) =>
-      s.api === vault.api && this.holdsMore(s, vault),
-    );
+    return this.inEachTurn("a service was taken out of the assignment", (projectId) => {
+      const misfit = this.misfits(projectId, false);
+      return (s) => s.api === vault.api && misfit(s);
+    });
+  }
+
+  /**
+   * Which sessions of the project no longer fit, decided from the connection, its catalog and the
+   * project's assignment as they are now; every live session of the project is checked, the
+   * current one and older ones agents still use. With `exact`, also those that lack a service the
+   * assignment reaches. Sessions of another connection are left to the connection change.
+   */
+  private misfits(projectId: string, exact: boolean): (s: LiveSession) => boolean {
+    const connection = this.connection();
+    // Stopping: the stop revokes everything.
+    if (!connection?.vault) return () => false;
+    const reach = this.reach(connection as Connection & { vault: Vault }, projectId);
+    if (reach === null) return () => false;
+    const api = connection.vault.api;
+    return (s) => s.api === api && (holdsMore(s, reach) || (exact && !sameList(s.minted, reach)));
   }
 
   /**
@@ -420,10 +432,10 @@ export class SessionManager {
    */
   private async inEachTurn(
     reason: string,
-    select: (projectId: string) => (s: LiveSession) => boolean,
+    select: (projectId: string, state: ProjectState) => (s: LiveSession) => boolean,
   ): Promise<Array<{ projectId: string; revoked: number }>> {
     const work = [...this.projects].map(async ([projectId, state]) => {
-      const ids = await state.queue.run(() => this.retire(state, reason, select(projectId)));
+      const ids = await state.queue.run(() => this.retire(state, reason, select(projectId, state)));
       if (ids.length === 0) return null;
       const r = await this.flushRevokeQueue(ids);
       return { projectId, revoked: r.revoked };
@@ -605,6 +617,7 @@ export class SessionManager {
         sessions: new Map(),
         queue: new SerialQueue(),
         renewing: false,
+        changes: 0,
         lastError: null,
         dropped: [],
         conflicts: [],
@@ -635,6 +648,11 @@ function held<T>(lease: Lease, work: (own: Lease) => T): T {
   if (result instanceof Promise) return result.finally(() => own.release()) as T;
   own.release();
   return result;
+}
+
+/** The session holds a service outside `reach`. */
+function holdsMore(session: LiveSession, reach: readonly string[]): boolean {
+  return session.services.some((name) => !reach.includes(name));
 }
 
 export function sameList(a: readonly string[], b: readonly string[]): boolean {

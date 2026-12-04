@@ -527,7 +527,7 @@ test("example: a panel revoke does not hold up launches in other projects", asyn
  * Cases from the final review. Each failed before its fix.
  */
 
-test("example: a session kept for entries written another way is revoked when a service leaves the bundle", { todo: "F1" }, async () => {
+test("example: a session kept for entries written another way is revoked when a service leaves the bundle", async () => {
   // prj-a gets svc-api and svc-git as single entries, which are all of bundle core, and a session;
   // the entries are written as the whole bundle core (same services, so the session is kept); then
   // svc-api leaves bundle core and the panel refreshes. Before the fix, the session was checked
