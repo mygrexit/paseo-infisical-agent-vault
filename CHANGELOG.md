@@ -26,6 +26,8 @@
 - Revoke, stop and changes of the connection or credentials wait for starts under way, so sessions those starts
   fetch are revoked too, and run one after another; starts wait for them within their 10 s
 - A credential change connects with the settings as saved, also during a connection change
+- Settings saved while a change or the revocation after an assignment change runs reach the next start at once
+- Starts that wait while the plugin stops get no session
 - A catalog or CA refresh from the panel reads anew instead of joining a read that began before
 - A session that holds a service taken out of a bundle is revoked once the service list is read, not only at
   the project's next start
