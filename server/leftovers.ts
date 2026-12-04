@@ -12,7 +12,8 @@ interface Check {
   note: number;
   /** When the check is due next. */
   due: number;
-  running: boolean;
+  /** The run under way, if any. */
+  running: Promise<void> | null;
 }
 
 /**
@@ -21,14 +22,17 @@ interface Check {
  * request without a clear answer (Infisical may have created the session). Notes are numbered;
  * a check clears only the notes made before its list read began, so a request without an answer
  * during a check is looked for by the next one. A vault keeps its check when its connection is
- * replaced: its retired client, which only uses the access token it has, still looks.
+ * replaced: its retired client, which only uses the access token it has, still looks. At stop,
+ * every check still noted runs at once (`finish`), and the log says when one could not.
  */
 export class LeftoverChecks {
   private readonly checks = new Map<Vault, Check>();
   private notes = 0;
+  /** What `report` already said, so a stop says it once. */
+  private readonly reported = new Set<string>();
 
   constructor(
-    private readonly check: (vault: Vault) => Promise<LeftoverResult>,
+    private readonly check: (vault: Vault, signal?: AbortSignal) => Promise<LeftoverResult>,
     private readonly now: () => number,
     /** How long after a failed check, or after a request without a clear answer, the next one runs. */
     private readonly retryMs: number,
@@ -46,29 +50,63 @@ export class LeftoverChecks {
       check.note = note;
       check.due = Math.max(check.due, due);
     } else {
-      this.checks.set(vault, { note, due, running: false });
+      this.checks.set(vault, { note, due, running: null });
     }
-    if (when === "now") this.run(vault);
+    if (when === "now") void this.run(vault);
   }
 
   /** Runs the checks that are due. */
   tick(): void {
-    for (const vault of this.checks.keys()) this.run(vault);
+    for (const vault of this.checks.keys()) void this.run(vault);
   }
 
-  /** Drops every check, at stop. */
-  clear(): void {
+  /**
+   * At stop: runs every check still noted at once, due or not, within `signal`, then drops them.
+   * When one could not finish, the log says so: for `current`, the vault of the connection in use,
+   * the next start's check finds what is left; for a replaced connection, its sessions may stay.
+   */
+  async finish(signal: AbortSignal, current: Vault | null): Promise<void> {
+    const runs = [...this.checks].map(async ([vault, check]) => {
+      if (check.running) await check.running;
+      if (this.checks.get(vault) === check) await this.run(vault, signal);
+    });
+    await untilAborted(Promise.all(runs), signal);
+    this.report(current);
     this.checks.clear();
   }
 
-  private run(vault: Vault): void {
+  /** Says once what checks are still noted, as `finish` does; for a stop that ran out of time. */
+  report(current: Vault | null): void {
+    const left = [...this.checks.keys()];
+    const say = (key: string, message: string) => {
+      if (this.reported.has(key)) return;
+      this.reported.add(key);
+      this.log(message);
+    };
+    if (current && left.includes(current)) {
+      say(
+        "current",
+        "not every session a request without an answer or an earlier run may have left active in Infisical was " +
+          "looked for before the stop; the next start's check for leftovers revokes them",
+      );
+    }
+    if (left.some((v) => v !== current)) {
+      say(
+        "previous",
+        "not every session the previous Infisical connection may have left active was looked for before the stop; " +
+          "they may stay active until they expire",
+      );
+    }
+  }
+
+  /** Runs the check for `vault` when it is due; with `signal` (at stop), at once and within it. */
+  private run(vault: Vault, signal?: AbortSignal): Promise<void> {
     const check = this.checks.get(vault);
-    if (!check || check.running || this.now() < check.due) return;
-    check.running = true;
+    if (!check || check.running || (!signal && this.now() < check.due)) return Promise.resolve();
     // Notes up to here were made before the list read begins.
     const covers = this.notes;
     const retry = () => (check.due = this.now() + this.retryMs);
-    void this.check(vault)
+    const running = this.check(vault, signal)
       .then((r) => {
         if (r.revoked > 0) this.log(`revoked ${r.revoked} session(s) left over from an earlier run`);
         if (r.failed === 0 && check.note <= covers) this.drop(vault, check);
@@ -87,8 +125,10 @@ export class LeftoverChecks {
         retry();
       })
       .finally(() => {
-        check.running = false;
+        check.running = null;
       });
+    check.running = running;
+    return running;
   }
 
   private drop(vault: Vault, check: Check): void {
@@ -102,4 +142,17 @@ function cannotLogIn(error: Error): boolean {
     error instanceof InfisicalError &&
     (error.code === CONNECTION_REPLACED || error.status === 401 || error.status === 403)
   );
+}
+
+/** Resolves when `work` settles or `signal` aborts, whichever comes first. */
+function untilAborted(work: Promise<unknown>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    work.then(done, done);
+  });
 }

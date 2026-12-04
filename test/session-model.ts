@@ -995,7 +995,7 @@ export class World {
    */
   checkLost(atStop = false): Violation[] {
     const mayStay = this.logs.some((l) => /may stay active until they expire/.test(l));
-    const nextStart = atStop && this.logs.some((l) => /the next start's check for leftovers revokes it/.test(l));
+    const nextStart = atStop && this.logs.some((l) => /the next start's check for leftovers revokes them/.test(l));
     return this.sessions
       .filter((s) => s.lost && !this.endedBy(s, Infinity))
       .filter((s) => !(mayStay && this.api(s.conn).retired !== null))

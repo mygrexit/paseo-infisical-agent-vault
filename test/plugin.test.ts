@@ -1190,3 +1190,41 @@ test("final review: what one connection found dropped is not shown for the next 
     await other.stop();
   }
 });
+
+test("final review: a session request without an answer just before a stop is looked for at the stop", async () => {
+  const { h, stop, logs } = start(
+    { defaultServices: ["test-b"] },
+    { createApi: (s: any) => lossyApi(s, { lossy: () => true }) },
+  );
+  await settle();
+  assert.equal(await h.runHook("agent.open.before", { request: openRequest() }), undefined);
+  assert.equal(mock.activeSessions().length, 1, "Infisical created the session");
+  await stop();
+  assert.equal(mock.activeSessions().length, 0, "the stop looked for it and revoked it");
+  assert.ok(logs.some((l) => /revoked 1 session\(s\) left over/.test(l)));
+});
+
+test("final review: a stop that cannot look for such a session says the next start revokes it", async () => {
+  let lists = 0;
+  const { h, stop, logs } = start(
+    { defaultServices: ["test-b"] },
+    {
+      createApi: (s: any) => {
+        const api = lossyApi(s, { lossy: () => true });
+        return {
+          ...api,
+          listOwnActiveSessions: async (metadata: Record<string, string>, signal?: AbortSignal) => {
+            // The start's own check works; the stop's finds Infisical down.
+            if (++lists > 1) throw new InfisicalError("Infisical is not reachable", null, null);
+            return api.listOwnActiveSessions(metadata, signal);
+          },
+        };
+      },
+    },
+  );
+  await settle();
+  await h.runHook("agent.open.before", { request: openRequest() });
+  await stop();
+  assert.equal(mock.activeSessions().length, 1);
+  assert.ok(logs.some((l) => /looked for before the stop; the next start's check for leftovers revokes them/.test(l)));
+});

@@ -197,13 +197,9 @@ async function property(which: Set<Invariant>, options: Partial<fc.Parameters<un
   );
 }
 
-test(
-  "session model: S1, S2, S3, S4, S5-renew, S6 and S7 hold in full over random event sequences",
-  { todo: "fails until the final review's F1 and F3 are fixed: S1-lost at a stop (default seed), S7 (FC_SEED=1)" },
-  async () => {
+test("session model: S1, S2, S3, S4, S5-renew, S6 and S7 hold in full over random event sequences", async () => {
   await property(new Set(ALL_INVARIANTS));
-  },
-);
+});
 
 // ---- The smallest cases found, as fixed examples ----
 
@@ -546,7 +542,7 @@ test("example: a session kept for entries written another way is revoked when a 
   assert.deepEqual(found, []);
 });
 
-test("example: a session request without an answer before a stop is looked for at the stop", { todo: "F3" }, async () => {
+test("example: a session request without an answer before a stop is looked for at the stop", async () => {
   // A launch's session request goes through, its answer is lost; then the plugin stops. Before the
   // fix, the stop dropped the pending check: the session stayed active and the log said nothing.
   const found = await example(["S1-lost"], async (w, pacer) => {

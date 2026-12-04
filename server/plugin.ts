@@ -297,17 +297,15 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
    * not keep them.
    */
   const leftovers = new LeftoverChecks(
-    (vault) => manager.revokeLeftovers(vault.api, timeoutSignal(20_000)),
+    (vault, signal) => manager.revokeLeftovers(vault.api, signal ?? timeoutSignal(20_000)),
     now,
     LEFTOVER_RETRY_MS,
     log,
     (vault) => connection?.vault === vault,
   );
   // A session request without a clear answer may have created a session nobody knows the ID of;
-  // a check a few minutes later revokes it.
-  manager.onUncertainCreate = (vault) => {
-    if (!stopped) leftovers.note(vault, "later");
-  };
+  // a check a few minutes later revokes it, or the stop's.
+  manager.onUncertainCreate = (vault) => leftovers.note(vault, "later");
 
   /**
    * Settings changes and credential changes, one after another. A settings change reads the
@@ -722,12 +720,16 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     // gets a session afterwards. Paseo sends SIGTERM 2 s after asking the plugin to stop; revoke
     // what fits in that time. Should launches hold the lock longer, this still runs once they end.
     const limit = timeLimit(STOP_BUDGET_MS, "stop");
+    let last: Vault | null = null;
     const stopping = lock.exclusive(async () => {
+      last = connection?.vault ?? null;
       connection = null;
-      leftovers.clear();
       // Its own time from when it can run: when launches held it up past the stop's time and the
       // process still runs, the revocations still get their chance.
-      return manager.revokeAll("the plugin stopped", limit.signal.aborted ? timeoutSignal(STOP_BUDGET_MS) : limit.signal);
+      const signal = limit.signal.aborted ? timeoutSignal(STOP_BUDGET_MS) : limit.signal;
+      // The checks still noted (a session request without an answer, the start's own) run now too.
+      const [r] = await Promise.all([manager.revokeAll("the plugin stopped", signal), leftovers.finish(signal, last)]);
+      return r;
     });
     const r = await untilAborted(stopping, limit.signal, "timeout").catch(() => null);
     limit.clear();
@@ -736,6 +738,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
         "the stop ran out of time before every session was revoked; starts under way may still get a session, " +
           "which the next start's check for leftovers revokes",
       );
+      leftovers.report(connection?.vault ?? last);
     } else if (r.revoked > 0) {
       log(`revoked ${r.revoked} session(s) on stop`);
     }
