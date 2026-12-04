@@ -674,6 +674,8 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
           "The credential files are set by hand under Advanced. Clear both paths there to store the credentials here.",
         );
       }
+      // Refused values change nothing: checked before the old client is set aside.
+      credentials.check(clientId, clientSecret);
       const { unrevoked, setAside } = await setAsideOldCredentials();
       let saved = false;
       try {

@@ -191,3 +191,25 @@ test("hardening: deleting while Infisical is down reports the sessions it could 
   assert.deepEqual(r, { removed: true, unrevoked: 1 });
   await stop();
 });
+
+test("final review: a refused save changes nothing, and revokes nothing", async () => {
+  const { h, stop, logs, open } = start();
+  const stored = await h.rpc("agent-vault.credentials.save", { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET });
+  h.setSettings({ clientIdFile: stored.clientIdFile, clientSecretFile: stored.clientSecretFile });
+  await settle(200);
+  assert.ok((await open())?.AGENT_VAULT_PROXY);
+  assert.equal(mock.activeSessions().length, 1);
+  // A space inside the secret: the app's form lets it through, the daemon refuses it.
+  await assert.rejects(
+    h.rpc("agent-vault.credentials.save", { clientId: CLIENT_ID, clientSecret: "pasted with a space" }),
+    /client secret looks wrong/,
+  );
+  await settle(200);
+  assert.equal(mock.activeSessions().length, 1, "the session in use stays");
+  assert.equal(readFileSync(stored.clientSecretFile, "utf8").trim(), CLIENT_SECRET);
+  assert.equal((await h.rpc("agent-vault.status", { projectId: "prj-a" })).restartNeeded, null);
+  assert.ok(!logs.some((l) => /before changing the credentials/.test(l)));
+  assert.ok((await open())?.AGENT_VAULT_PROXY, "and launches go on with it");
+  assert.equal(mock.activeSessions().length, 1);
+  await stop();
+});
