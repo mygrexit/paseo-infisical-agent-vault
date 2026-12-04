@@ -25,7 +25,9 @@ export interface LiveSession {
   projectId: string;
   /** What was asked for (the assignment at the time), sorted. */
   requested: string[];
-  /** What the session carries, sorted. */
+  /** The services asked for (what the entries reached), sorted. */
+  minted: string[];
+  /** What the session carries, sorted; Infisical may have given fewer than `minted`. */
   services: string[];
   /** `host:port` keys the session's services cover, sorted. */
   hostKeys: string[];
@@ -210,11 +212,11 @@ export class SessionManager {
       });
   }
 
-  /** True when `entries` reach exactly the session's services with the catalog as last read. */
+  /** True when `entries` reach exactly what the session was asked for, with the catalog as last read. */
   private sameReach(session: LiveSession, entries: readonly string[], vault: Vault): boolean {
     const snap = vault.catalog.snapshot();
     if (snap.fetchedAt === null) return false;
-    return sameList(expandEntries(entries, snap.services).services, session.services);
+    return sameList(expandEntries(entries, snap.services).services, session.minted);
   }
 
   /**
@@ -228,11 +230,15 @@ export class SessionManager {
     return session.services.some((name) => !reached.has(name));
   }
 
-  /** False when the catalog, as last read, would give the session a different set of services. */
+  /**
+   * False when the session's entries, with the catalog as last read, reach other services than
+   * the session was asked for. Compared with what was asked for, not with what Infisical gave: a
+   * session Infisical gave fewer services is reported once, not fetched again at every launch.
+   */
   private matchesCatalog(session: LiveSession, vault: Vault): boolean {
     const snap = vault.catalog.snapshot();
     if (snap.fetchedAt === null) return true;
-    return sameList(expandEntries(session.requested, snap.services).services, session.services);
+    return sameList(expandEntries(session.requested, snap.services).services, session.minted);
   }
 
   /** Fetches a session with `connection`; runs in the project's turn. */
@@ -245,7 +251,13 @@ export class SessionManager {
   ): Promise<LiveSession> {
     try {
       const session = await this.create(connection, state, projectId, projectName, requested);
+      const missing = session.minted.filter((name) => !session.services.includes(name));
       state.lastError = null;
+      if (missing.length > 0) {
+        const message = `Infisical left services out of the session: ${missing.join(", ")}`;
+        state.lastError = { message, at: this.now() };
+        this.log(`${message} (project ${projectId})`);
+      }
       return session;
     } catch (error) {
       state.lastError = { message: (error as Error).message, at: this.now() };
@@ -317,6 +329,7 @@ export class SessionManager {
       token: created.token,
       projectId,
       requested,
+      minted: [...chosen].sort(),
       services,
       hostKeys: [...new Set(services.flatMap((n) => hostKeys(byName.get(n)?.hostPattern)))].sort(),
       createdAt: started,

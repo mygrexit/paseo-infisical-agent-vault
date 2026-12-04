@@ -836,3 +836,31 @@ test("review 3: a start that runs out of time during its workspace lookup does n
   assert.equal(mock.sessions.length, 2);
   await stop();
 });
+
+test("review 3: a session Infisical gives fewer services is reported, not fetched again at every start", async () => {
+  class Short extends InfisicalClient {
+    async createSession(input: Parameters<InfisicalClient["createSession"]>[0], signal?: AbortSignal) {
+      const created = await super.createSession(input, signal);
+      return { ...created, services: created.services.filter((n) => n !== "test-a") };
+    }
+  }
+  const { h, stop, logs } = start(
+    { assignments: { "prj-a": ["test-a", "test-b"] } },
+    {
+      createApi: (s: any) =>
+        new Short({ baseUrl: s.infisicalUrl, projectId: s.projectId, readClientId: async () => CLIENT_ID, readClientSecret: async () => CLIENT_SECRET }),
+    },
+  );
+  await settle();
+  const first = await h.runHook("agent.open.before", { request: openRequest() });
+  for (const agentId of ["a2", "a3"]) {
+    const next = await h.runHook("agent.open.before", { request: openRequest({ agentId }) });
+    await settle(50);
+    assert.equal(tokenOf(next.env), tokenOf(first.env));
+  }
+  assert.equal(mock.sessions.length, 1, "no new session for each start");
+  const status = await h.rpc("agent-vault.status", { projectId: "prj-a" });
+  assert.match(status.lastError.message, /left services out of the session: test-a/);
+  assert.ok(logs.some((l) => /left services out/.test(l)));
+  await stop();
+});
