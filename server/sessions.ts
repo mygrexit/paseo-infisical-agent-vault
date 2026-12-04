@@ -54,8 +54,6 @@ interface ProjectState {
   terminals: Map<string, number>;
   /** Why sessions of this project last ended early, shown with "restart needed". */
   endReason: string | null;
-  /** Counts revocations of the whole project, so a fetch that was under way is not kept. */
-  epoch: number;
 }
 
 export const SESSION_LABEL_MAX = 128;
@@ -87,8 +85,6 @@ export class SessionManager {
   private readonly projects = new Map<string, ProjectState>();
   /** Sessions whose revocation failed; retried on the next revocation, by the prune timer and at stop. */
   private readonly revokeQueue = new Map<string, LiveSession>();
-  /** Counts revocations of every session, as on stop or a connection change. */
-  private epoch = 0;
   /**
    * Called when a session request failed in a way that leaves open whether Infisical created the
    * session (no answer, a server error), so the plugin can look for it later.
@@ -271,8 +267,6 @@ export class SessionManager {
     requested: string[],
   ): Promise<LiveSession> {
     const { api, catalog: source } = connection.vault;
-    const epoch = this.epoch;
-    const projectEpoch = state.epoch;
     let catalog;
     try {
       catalog = await source.get(CATALOG_MAX_AGE_MS);
@@ -336,21 +330,8 @@ export class SessionManager {
       revoked: false,
       api,
     };
-    // The connection or the assignment may have changed, the sessions been revoked, or a newer
-    // catalog have taken a service out of what the assignment reaches, while the session was fetched.
-    const now = this.connection();
-    if (
-      now?.vault?.api !== api ||
-      !sameList(assignedServices(now.settings, projectId), requested) ||
-      this.epoch !== epoch ||
-      state.epoch !== projectEpoch ||
-      this.holdsMore(session, now.vault)
-    ) {
-      session.revoked = true;
-      this.revokeQueue.set(session.id, session);
-      void this.flushRevokeQueue([session.id]);
-      throw new VaultUnavailableError("The sessions were revoked or the settings changed while fetching one; start again");
-    }
+    // Kept as it is: revocations and assignment or catalog changes that came meanwhile queue
+    // behind this turn and take it out of use if it no longer fits.
     state.sessions.set(session.id, session);
     state.current = session;
     this.log(`fetched a session for project ${projectId} (${session.services.length} services)`);
@@ -388,7 +369,6 @@ export class SessionManager {
   async revokeProject(projectId: string, reason: string): Promise<{ revoked: number; failed: number }> {
     const state = this.projects.get(projectId);
     if (!state) return { revoked: 0, failed: 0 };
-    state.epoch++;
     const ids = this.retire(state, reason, () => true);
     return this.flushRevokeQueue(ids);
   }
@@ -433,7 +413,6 @@ export class SessionManager {
   }
 
   async revokeAll(reason: string, signal?: AbortSignal): Promise<{ revoked: number; failed: number }> {
-    this.epoch++;
     for (const state of this.projects.values()) this.retire(state, reason, () => true);
     return this.flushRevokeQueue(undefined, signal);
   }
@@ -604,7 +583,6 @@ export class SessionManager {
         agents: new Map(),
         terminals: new Map(),
         endReason: null,
-        epoch: 0,
       };
       this.projects.set(projectId, state);
     }

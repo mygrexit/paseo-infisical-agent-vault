@@ -686,7 +686,7 @@ test("review 2: a wider older session is revoked too, not only the current one",
   await stop();
 });
 
-test("review 2: a session fetched while the catalog takes a service out is not handed out", async () => {
+test("review 2: a session fetched while the catalog takes a service out is revoked and not handed out again", async () => {
   const { h, stop } = start({ assignments: { "prj-a": ["bundle:bundle-b"] } });
   await settle(200);
   await h.rpc("agent-vault.catalog", {});
@@ -695,9 +695,14 @@ test("review 2: a session fetched while the catalog takes a service out is not h
   await settle(30);
   mock.services = mock.services.map((s) => (s.name === "test-b" ? { ...s, bundles: ["bundle-a"] } : s));
   await h.rpc("agent-vault.catalog", { refresh: true });
-  assert.equal(await pending, undefined);
+  // The start began before the refresh and finishes with what it fetched.
+  const first = await pending;
   await settle(300);
-  assert.equal(mock.activeSessions().length, 0, "the wider session was revoked");
+  assert.equal(mock.activeSessions().length, 0, "the wider session was revoked after the read");
+  mock.delays = {};
+  const next = await h.runHook("agent.open.before", { request: openRequest({ agentId: "a2" }) });
+  assert.notEqual(tokenOf(next.env), tokenOf(first.env));
+  assert.deepEqual(mock.activeSessions().map((s) => s.services), [["test-a2"]]);
   await stop();
 });
 

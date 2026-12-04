@@ -381,14 +381,9 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
           const ws = await resolveWorkspace(paseo, workspaceId);
           projectId = ws.projectId;
           if (ws.untrusted) return null;
-          // The vault cannot change while the lease is held.
-          const held = connection;
-          if (!held?.vault) {
-            if (held && connectionProblems(held.settings).length === 0) {
-              throw new VaultUnavailableError("Agent Vault is not ready yet");
-            }
-            return null; // Not configured: the plugin stays out of the way.
-          }
+          // Not configured: the plugin stays out of the way. The vault cannot change while the
+          // lease is held.
+          if (!connection?.vault) return null;
           const granted = await manager.acquire(ws.projectId, ws.projectName, lease, limit.signal);
           if (!granted) return null;
           // From here on, one connection: the one the session goes with.
