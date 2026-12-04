@@ -23,4 +23,11 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - run: npm publish
+      - name: Publish unless this version is already on npm
+        run: |
+          spec="$(node -p 'const p=require("./package.json"); p.name + "@" + p.version')"
+          if npm view "$spec" version >/dev/null 2>&1; then
+            echo "$spec is already published"
+          else
+            npm publish
+          fi
