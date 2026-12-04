@@ -254,3 +254,10 @@ test("hardening: the Infisical URL takes plain http only for this machine", asyn
   assert.equal(infisicalUrlProblem("http://[::1]:8080"), null);
   assert.match(infisicalUrlProblem("http://infisical.internal") ?? "", /https/);
 });
+
+test("final review: the machine identity form says which Infisical the credentials go to", async () => {
+  const { credentialsUsedWith } = await import("../shared/settings");
+  assert.match(credentialsUsedWith("https://eu.infisical.com/"), /^Used with https:\/\/eu\.infisical\.com, the Infisical URL as saved/);
+  assert.doesNotMatch(credentialsUsedWith("https://user:pw@infisical.example"), /user|pw/);
+  assert.match(credentialsUsedWith(""), /No Infisical URL saved yet\. Save it under Infisical first/);
+});

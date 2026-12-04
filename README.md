@@ -52,7 +52,9 @@ have moved since.
 5. **Connect Paseo.** In Paseo open *Settings*, pick the host, then *Plugins → Agent Vault*:
    - Under *Infisical*, enter the Infisical URL (`https://app.infisical.com`, `https://eu.infisical.com`, or your
      own instance) and the project ID. Under *Proxy*, enter the proxy URL. Click *Save*.
-   - Under *Machine identity*, paste the client ID and secret and click *Store*. The plugin then tests the connection: it
+   - Under *Machine identity*, paste the client ID and secret and click *Store*. Save the Infisical URL first: the
+     plugin logs in with the stored credentials right away, at the URL then saved, which the form shows. When you
+     move the host to another Infisical, change the URL first, then store that instance's credentials. The plugin then tests the connection: it
      checks the settings, the credentials, the login, the project, the granted services and the proxy, fetches
      a one-minute test session and revokes it right away. The first failing step is marked with what to do.
    - Once *Status* at the top says *Connected*, click *Edit* next to a project under *Projects* and switch on its

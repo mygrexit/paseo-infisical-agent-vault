@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { credentialsRpc, deleteCredentialsRpc, saveCredentialsRpc } from "../shared/rpc";
-import type { Settings } from "../shared/settings";
+import { credentialsUsedWith, type Settings } from "../shared/settings";
 import { StatusPill } from "./visuals";
 
 const CREDENTIALS_KEY = ["agent-vault", "credentials"];
@@ -150,7 +150,7 @@ export function CredentialsCard({
       <SettingsCard>
         <SettingsRow
           label="Client ID and secret stored"
-          hint={`On ${when(s.storedAt)} in ${s.dir}, readable only by the daemon user. The secret cannot be shown again.`}
+          hint={`On ${when(s.storedAt)} in ${s.dir}, readable only by the daemon user. The secret cannot be shown again.\n${credentialsUsedWith(values.infisicalUrl)}`}
         >
           <StatusPill tone={s.inUse ? "success" : "warning"} label={s.inUse ? "In use" : "Not in use"} theme={theme} />
         </SettingsRow>
@@ -191,6 +191,7 @@ export function CredentialsCard({
 
   return (
     <SettingsCard key={`credentials-${formKey}`}>
+      <SettingsRow label="Infisical" hint={credentialsUsedWith(values.infisicalUrl)} />
       <SettingsInput
         label="Client ID"
         hint="Universal Auth of the machine identity in Infisical"
