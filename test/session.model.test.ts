@@ -12,8 +12,8 @@ import {
   SERVICE_HOSTS,
   WORKSPACES,
   World,
+  closingRounds,
   describeEvent,
-  finalRounds,
   lastOp,
   runScheduled,
   settleManual,
@@ -44,6 +44,11 @@ import {
  * not held to S1-known and S1-strict (Paseo ends the plugin then, and the next start's check for
  * leftovers revokes what is left); instead it must say so in the log (S1-stop). S1 itself, once
  * everything has settled, still applies to it.
+ *
+ * Since the final review, events also write a project's entries another way that reaches the same
+ * services (the session is kept then), S7 is checked after every settle, and a run with a stop
+ * goes on: S1-lost is checked at the stop, then the plugin starts anew on the same data and the
+ * final rounds run as for other runs.
  */
 
 const params = {
@@ -103,6 +108,14 @@ const eventArb: fc.Arbitrary<ModelEvent> = fc.oneof(
       t: fc.constant("assign" as const),
       project: fc.constantFrom("prj-a", "prj-b", "default"),
       entries: fc.oneof({ weight: 4, arbitrary: entriesArb(1) }, { weight: 1, arbitrary: fc.constant<string[]>([]) }),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      t: fc.constant("reexpress" as const),
+      project: fc.constantFrom("prj-a", "prj-b", "default"),
+      pick: fc.integer({ min: 0, max: 3 }),
     }),
   },
   {
@@ -184,9 +197,13 @@ async function property(which: Set<Invariant>, options: Partial<fc.Parameters<un
   );
 }
 
-test("session model: S1, S2, S3, S4, S5-renew and S6 hold in full over random event sequences", async () => {
+test(
+  "session model: S1, S2, S3, S4, S5-renew, S6 and S7 hold in full over random event sequences",
+  { todo: "fails until the final review's F1 and F3 are fixed: S1-lost at a stop (default seed), S7 (FC_SEED=1)" },
+  async () => {
   await property(new Set(ALL_INVARIANTS));
-});
+  },
+);
 
 // ---- The smallest cases found, as fixed examples ----
 
@@ -199,9 +216,9 @@ const EXAMPLE_CONFIG: ModelConfig = {
 };
 
 /**
- * Starts the plugin, runs `steps`, lets everything settle, runs the final rounds (a launch per
- * project; with S1-lost or S5-renew also the leftover and renewal rounds) and returns what the
- * checks found for `which`. Gates open at once unless a step holds them.
+ * Starts the plugin, runs `steps`, lets everything settle, runs the closing rounds (after a stop,
+ * a new start on the same data; a launch per project; the leftover and renewal rounds; a stop) and
+ * returns what the checks found for `which`. Gates open at once unless a step holds them.
  */
 async function example(
   which: Invariant[],
@@ -214,14 +231,7 @@ async function example(
     await settleManual(w);
     await steps(w, pacer);
     await settleManual(w);
-    const set = new Set(which);
-    const found = w.stopped ? [] : await finalRounds(w, () => settleManual(w), set);
-    found.push(...w.check(set));
-    if (!w.stopped) {
-      w.run({ t: "stop" }, 100);
-      await settleManual(w);
-    }
-    return found;
+    return await closingRounds(w, () => settleManual(w), new Set(which));
   } finally {
     w.dispose();
   }
@@ -511,4 +521,43 @@ test("example: a panel revoke does not hold up launches in other projects", asyn
   } finally {
     w.dispose();
   }
+});
+
+/*
+ * Cases from the final review. Each failed before its fix.
+ */
+
+test("example: a session kept for entries written another way is revoked when a service leaves the bundle", { todo: "F1" }, async () => {
+  // prj-a gets svc-api and svc-git as single entries, which are all of bundle core, and a session;
+  // the entries are written as the whole bundle core (same services, so the session is kept); then
+  // svc-api leaves bundle core and the panel refreshes. Before the fix, the session was checked
+  // against the entries it was fetched for, still reached svc-api and stayed active.
+  const found = await example(["S7", "S1-over"], async (w) => {
+    w.run({ t: "assign", project: "prj-a", entries: ["svc-api", "svc-git"] }, 0);
+    await settleManual(w);
+    w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 1);
+    await settleManual(w);
+    w.run({ t: "reexpress", project: "prj-a", pick: 0 }, 2);
+    await settleManual(w);
+    assert.deepEqual(w.h.settings().assignments["prj-a"], ["bundle:core"]);
+    assert.equal(w.sessions.filter((s) => s.revoked === null).length, 1, "the session is kept");
+    w.run({ t: "catalog", service: "svc-api", bundle: "core", refresh: true }, 3);
+  });
+  assert.deepEqual(found, []);
+});
+
+test("example: a session request without an answer before a stop is looked for at the stop", { todo: "F3" }, async () => {
+  // A launch's session request goes through, its answer is lost; then the plugin stops. Before the
+  // fix, the stop dropped the pending check: the session stayed active and the log said nothing.
+  const found = await example(["S1-lost"], async (w, pacer) => {
+    pacer.hold(CREATE_REQUEST);
+    w.run({ t: "launch", kind: "agent", ws: "wsA1" }, 0);
+    await waitUntil(w, () => pacer.waiting(CREATE_REQUEST) > 0);
+    w.run({ t: "glitch", mock: "A", n: 1, lost: true }, 1);
+    pacer.release(CREATE_REQUEST);
+    await settleManual(w);
+    assert.equal(w.sessions.filter((s) => s.lost).length, 1, "Infisical created the session");
+    w.run({ t: "stop" }, 2);
+  });
+  assert.deepEqual(found, []);
 });

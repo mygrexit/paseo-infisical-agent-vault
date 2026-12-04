@@ -21,7 +21,8 @@ import type { CatalogService } from "../shared/rpc";
  *
  * Single entries are never left out, so two of them on one host clash in the session. The picker
  * does not let that happen: A1 and A4 start from lists without such a pair, and A4 switches a
- * service on only when the picker would.
+ * service on only when the picker would. A4-stale applies a change the picker decided on the list
+ * it shows to another list, as saved meanwhile elsewhere.
  */
 
 const params = {
@@ -270,6 +271,66 @@ test("A4: the switches without a pick from the picker", () => {
     fc.property(validCaseArb, fc.constantFrom(...SERVICE_POOL), ({ catalog, entries }, name) => {
       assert.deepEqual(singleClashes(setSingleService(entries, name, false, catalog), catalog), []);
       if (byName(catalog, name)) assert.deepEqual(singleClashes(preferService(entries, name, catalog), catalog), []);
+    }),
+    params,
+  );
+});
+
+/**
+ * A step as the picker decides it on the list it shows (`view`) and applies it to the list as saved
+ * by then (`latest`), which another window may have changed: whether a switch goes on or off, and
+ * whether it is offered at all, comes from `view`; the change runs on `latest`, as in
+ * `client/bundle-picker.tsx`. Null when the picker does not offer the step on `view`.
+ */
+function applyStale(
+  view: readonly string[],
+  latest: readonly string[],
+  step: Step,
+  catalog: readonly CatalogService[],
+): string[] | null {
+  const { services, leftOut } = expandEntries(view, catalog);
+  if (step.kind === "whole") {
+    if (membersOf(catalog, step.bundle).length === 0) return null;
+    return setWholeBundle(latest, step.bundle, step.on, catalog);
+  }
+  const service = byName(catalog, step.name);
+  if (!service) return null;
+  if (step.kind === "prefer") {
+    if (!leftOut.some((l) => l.service === step.name)) return null;
+    // Taken only while it is still left out in the saved list.
+    return expandEntries(latest, catalog).leftOut.some((l) => l.service === step.name)
+      ? preferService(latest, step.name, catalog)
+      : [...latest];
+  }
+  const on = !services.includes(step.name);
+  if (on && conflictsWith(service, servicesOf(catalog, services)).length > 0) return null;
+  return setSingleService(latest, step.name, on, catalog);
+}
+
+/** A list the picker shows, and the list as saved by then: another one, or the same plus an entry. */
+const staleCaseArb = catalogArb.chain((catalog) =>
+  fc.record({
+    catalog: fc.constant(catalog),
+    view: entriesArb(catalog).map((e) => valid(e, catalog)),
+    other: entriesArb(catalog),
+    same: fc.boolean(),
+  }).map(({ catalog, view, other, same }) => ({
+    catalog,
+    view,
+    latest: valid(same ? [...new Set([...view, ...other.slice(0, 1)])] : other, catalog),
+  })),
+);
+
+test("A4-stale: a change decided on the list shown and applied to the list saved by then adds no clash", { todo: "F2" }, () => {
+  fc.assert(
+    fc.property(staleCaseArb, stepArb, ({ catalog, view, latest }, step) => {
+      const after = applyStale(view, latest, step, catalog);
+      if (after === null) return;
+      assert.deepEqual(
+        singleClashes(after, catalog),
+        [],
+        `${JSON.stringify(step)} decided on ${JSON.stringify(view)}, applied to ${label(latest, catalog)}`,
+      );
     }),
     params,
   );

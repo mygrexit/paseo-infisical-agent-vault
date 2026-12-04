@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type fc from "fast-check";
 import { createPlugin, type TimeLimit } from "../server/plugin";
-import { forgetRefusedLogins, InfisicalClient } from "../server/infisical";
+import { forgetRefusedLogins, InfisicalClient, toCatalogService } from "../server/infisical";
 import { buildEnv } from "../server/env";
 import { expandEntries } from "../shared/assignment";
 import { hostKeys } from "../shared/hosts";
@@ -27,10 +27,18 @@ import { createHarness, must, nth, openRequest } from "./harness";
  *
  * And, from the review of PR 3:
  * - S1-lost: a session Infisical created although its answer never reached the plugin is revoked
- *   once the checks for leftovers had their turn (unless the plugin said it may stay active).
+ *   once the checks for leftovers had their turn. Excused only for a session of a connection that
+ *   was replaced, when the log says such sessions may stay active until they expire. In a run with
+ *   a stop, it is checked at the stop (excused for the connection in use when the stop's log says
+ *   the next start revokes it) and again after the plugin was started anew on the same data.
  * - S1-over: a session is not revoked while it fits the assignment and nothing else ends it.
  * - S5-renew: a session past half its lifetime is renewed (or the panel says why not); a launch
  *   that ran out of time mid-way never stops its project from renewing.
+ *
+ * And, from the final review:
+ * - S7: once everything has settled, no active session of the connection in use holds a service
+ *   the project's assignment as last saved does not reach with the catalog as the plugin last read
+ *   it, unless its revocation failed and the log says so. Checked after every settle.
  *
  * The plugin runs on the model's clock (`time` events move it and run the plugin's upkeep), with
  * time limits the model decides: a launch or stop marked short runs out of time when the pacer
@@ -54,6 +62,8 @@ export type ModelEvent =
   | { t: "launch"; kind: "agent" | "terminal" | "command"; ws: string; short?: boolean }
   | { t: "revoke"; project: string }
   | { t: "assign"; project: string; entries: string[] }
+  /** The project's entries written another way that reaches the same services (`pick` chooses how). */
+  | { t: "reexpress"; project: string; pick: number }
   | { t: "proxy"; pick: number; caFile: number; git: boolean; general: boolean }
   | { t: "connection"; to: ConnName; pick: number }
   | { t: "credSave" }
@@ -112,7 +122,8 @@ export type Invariant =
   | "S3-asked"
   | "S4"
   | "S5-renew"
-  | "S6";
+  | "S6"
+  | "S7";
 
 export const ALL_INVARIANTS: Invariant[] = [
   "S1",
@@ -129,6 +140,7 @@ export const ALL_INVARIANTS: Invariant[] = [
   "S4",
   "S5-renew",
   "S6",
+  "S7",
 ];
 
 export interface Violation {
@@ -190,6 +202,8 @@ export function describeEvent(e: ModelEvent): string {
       return `panel revoke of ${e.project}`;
     case "assign":
       return `assign ${e.project} = [${e.entries.join(", ")}]`;
+    case "reexpress":
+      return `write the entries of ${e.project} another way with the same services (#${e.pick})`;
     case "proxy":
       return `proxy settings: proxy #${e.pick}, CA #${e.caFile}, git ${e.git ? "on" : "off"}, general proxy ${e.general ? "on" : "off"}`;
     case "connection":
@@ -245,6 +259,8 @@ interface SessionRec {
 
 interface ApiRec {
   k: number;
+  /** Which start of the plugin made it (the model starts it again after a stop). */
+  instance: number;
   settings: Settings;
   mock: MockName;
   /** When the plugin made it. */
@@ -327,10 +343,16 @@ export class World {
   readonly pending = new Set<Promise<unknown>>();
   /** When a service list reached the plugin. */
   readonly catalogReads: number[] = [];
+  /** Each service list that reached the plugin: when, through which connection, what it held. */
+  readonly catalogLists: Array<{ tick: number; api: number; services: CatalogEntry[] }> = [];
   /** The model's clock, in milliseconds, and when it moved. */
   clock = Date.now();
   readonly clockLog: Array<{ tick: number; clock: number }> = [];
   stopped = false;
+  /** How often the plugin was started. */
+  instance = 0;
+  /** The connection in use when the plugin was last stopped. */
+  private apiAtStop: number | null = null;
   private time = 0;
   /** The plugin's periodic upkeep, run by `time` events. */
   private upkeep: (() => void) | null = null;
@@ -405,6 +427,7 @@ export class World {
 
   /** Starts the plugin; its first settings read and the leftover check run through the gates. */
   start(): void {
+    this.instance++;
     this.stopPlugin = createPlugin(this.h.server, {
       hostId: "testhost-1234",
       daemonEnv: {},
@@ -424,6 +447,16 @@ export class World {
         };
       },
     });
+  }
+
+  /**
+   * Starts the plugin anew on the same data folder and settings after a stop, as Paseo does after a
+   * restart. Its check for leftovers then runs as at any start.
+   */
+  restart(): void {
+    if (!this.stopped) throw new Error("restart() needs a stop first");
+    this.stopped = false;
+    this.start();
   }
 
   /** A time limit that passes only when the pacer opens its gate, for launches and stops marked short. */
@@ -499,11 +532,12 @@ export class World {
   private createApi(s: Settings): InfisicalClient {
     const k = this.apis.length;
     const mock: MockName = s.infisicalUrl === this.mocks.B.url ? "B" : "A";
-    const rec: ApiRec = { k, settings: s, mock, made: this.tick(), firstUse: null, retired: null };
+    const rec: ApiRec = { k, instance: this.instance, settings: s, mock, made: this.tick(), firstUse: null, retired: null };
     this.apis.push(rec);
     // A new connection is a connection change: every session of the ones before it must end. The
-    // change began when the plugin retired the connection before it.
-    if (k > 0) {
+    // change began when the plugin retired the connection before it. The first connection after a
+    // restart changes nothing: the stop ended the sessions before it.
+    if (k > 0 && nth(this.apis, k - 1).instance === this.instance) {
       this.ops.push({
         label: `connection #${k} replacing the ones before`,
         kind: "connection",
@@ -618,7 +652,15 @@ export class World {
     }
     await this.pacer.gate(`<- ${label}: ${status}`);
     if (made) made.delivered = this.tick();
-    if (kind === "list services" && status === 200) this.catalogReads.push(this.tick());
+    if (kind === "list services" && status === 200) {
+      const tick = this.tick();
+      this.catalogReads.push(tick);
+      const listed = (JSON.parse(text) as { services: unknown[] }).services
+        .map(toCatalogService)
+        .filter((x) => x !== null)
+        .map((x) => ({ name: x.name, hostPattern: x.hostPattern ?? "", bundles: [...x.bundles].sort() }));
+      this.catalogLists.push({ tick, api: api.k, services: listed });
+    }
     return new Response(text, { status, headers: { "content-type": "application/json" } });
   }
 
@@ -681,6 +723,18 @@ export class World {
         const cur = this.h.settings();
         if (e.project === "default") this.setSettings({ defaultServices: e.entries });
         else this.setSettings({ assignments: { ...cur.assignments, [e.project]: e.entries } });
+        return;
+      }
+      case "reexpress": {
+        const cur = this.h.settings();
+        const entries = e.project === "default" ? cur.defaultServices : assignedServices(cur, e.project);
+        // The catalog the settings screen shows: the plugin's last read, else Infisical's.
+        const catalog = this.catalogLists.at(-1)?.services ?? this.catalogs.at(-1)!.services;
+        const ways = sameReachWays(entries, catalog);
+        if (ways.length === 0) return;
+        const next = nth(ways, e.pick % ways.length);
+        if (e.project === "default") this.setSettings({ defaultServices: next });
+        else this.setSettings({ assignments: { ...cur.assignments, [e.project]: next } });
         return;
       }
       case "proxy":
@@ -782,6 +836,7 @@ export class World {
       case "stop": {
         if (this.stopped || !this.stopPlugin) return;
         this.stopped = true;
+        this.apiAtStop = this.apis.at(-1)?.k ?? null;
         const op = this.op(tag, "stop", (x) => x.asked < (op.end ?? Infinity));
         op.short = e.short ?? false;
         this.stopOp = op;
@@ -931,16 +986,59 @@ export class World {
     return out;
   }
 
-  /** S1-lost: run once the checks for leftovers had their turn (see `leftoverRounds`). */
-  checkLost(): Violation[] {
-    // The plugin may say that sessions of a replaced connection may stay active until they expire.
-    if (this.logs.some((l) => /may stay active until they expire/.test(l))) return [];
+  /**
+   * S1-lost: run once the checks for leftovers had their turn (see `leftoverRounds`), or right after
+   * a stop (`atStop`). A session of a connection that was replaced is excused when the log says
+   * such sessions may stay active until they expire; at a stop, a session of the connection then in
+   * use is excused when the stop's log says the next start revokes it (the model then starts the
+   * plugin anew and checks again).
+   */
+  checkLost(atStop = false): Violation[] {
+    const mayStay = this.logs.some((l) => /may stay active until they expire/.test(l));
+    const nextStart = atStop && this.logs.some((l) => /the next start's check for leftovers revokes it/.test(l));
     return this.sessions
       .filter((s) => s.lost && !this.endedBy(s, Infinity))
+      .filter((s) => !(mayStay && this.api(s.conn).retired !== null))
+      .filter((s) => !(nextStart && s.conn === this.apiAtStop))
       .map((s) => ({
         inv: "S1-lost" as const,
-        message: `session #${s.n} (${s.project}, conn #${s.conn}), created although its answer was lost, is still active after the checks for leftovers`,
+        message:
+          `session #${s.n} (${s.project}, conn #${s.conn}), created although its answer was lost, is still active ` +
+          (atStop ? "after the stop" : "after the checks for leftovers"),
       }));
+  }
+
+  /**
+   * S7: once everything has settled, no active session of the connection in use holds a service
+   * the assignment as last saved does not reach with the catalog as the plugin last read it through
+   * that connection. Sessions whose answer was lost are left to S1-lost; a session whose revocation
+   * failed is excused when the log says so.
+   */
+  checkS7(): Violation[] {
+    if (this.stopped) return [];
+    const api = this.apis.at(-1);
+    if (!api || api.retired !== null || api.instance !== this.instance) return [];
+    const latest = this.history.at(-1)!.values;
+    if (connectionKey(latest) !== connectionKey(api.settings)) return [];
+    const read = this.catalogLists.filter((r) => r.api === api.k).at(-1);
+    if (!read) return [];
+    const reported = this.logs.some((l) => /could not revoke/.test(l));
+    const out: Violation[] = [];
+    for (const s of this.sessions) {
+      if (s.conn !== api.k || s.lost || this.endedBy(s, Infinity)) continue;
+      if (reported && s.revokeFailed.length > 0) continue;
+      const reach = new Set(expandEntries(assignedServices(latest, s.project), read.services).services);
+      const outside = s.services.filter((n) => !reach.has(n));
+      if (outside.length > 0) {
+        out.push({
+          inv: "S7",
+          message:
+            `session #${s.n} (${s.project}) is still active and holds ${outside.join(", ")}, which the assignment ` +
+            `[${assignedServices(latest, s.project).join(", ")}] no longer reaches with the catalog read at ${read.tick}`,
+        });
+      }
+    }
+    return out;
   }
 
   /**
@@ -1233,6 +1331,36 @@ export class World {
   }
 }
 
+/**
+ * Other entry lists that reach exactly the same services with `catalog`, as a user gets by
+ * switching a whole bundle on over its single services, or by picking a whole bundle's services
+ * one by one: single entries folded into a whole bundle, a whole bundle written as the services it
+ * reaches, every service reached written as a single entry.
+ */
+export function sameReachWays(entries: readonly string[], catalog: readonly CatalogEntry[]): string[][] {
+  const tidy = (list: readonly string[]) => [...new Set(list)].sort();
+  const reach = expandEntries(entries, catalog).services;
+  if (reach.length === 0) return [];
+  const ways: string[][] = [];
+  for (const bundle of BUNDLES) {
+    const members = catalog.filter((c) => c.bundles.includes(bundle)).map((c) => c.name);
+    if (members.length === 0) continue;
+    ways.push(tidy([...entries.filter((e) => !members.includes(e)), `bundle:${bundle}`]));
+    if (entries.includes(`bundle:${bundle}`)) {
+      ways.push(tidy([...entries.filter((e) => e !== `bundle:${bundle}`), ...members.filter((m) => reach.includes(m))]));
+    }
+  }
+  ways.push(tidy(reach));
+  const own = tidy(entries).join(",");
+  const seen = new Set<string>([own]);
+  return ways.filter((w) => {
+    const key = w.join(",");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return expandEntries(w, catalog).services.join(",") === reach.join(",");
+  });
+}
+
 /** As `readSecretFile` in server/credentials.ts, but synchronous. */
 function readSecretFileNow(label: string, path: string): string {
   let text: string;
@@ -1261,7 +1389,8 @@ function shownEnv(env: Record<string, string>): string {
 
 /**
  * Runs `events` against a fresh plugin, with every gate and every event start decided by the
- * scheduler, until everything has settled. Events after a stop are dropped.
+ * scheduler, until everything has settled, then the closing rounds (see `closingRounds`). Events
+ * after a stop are dropped.
  */
 export async function runScheduled(
   mocks: Record<MockName, MockInfisical>,
@@ -1282,26 +1411,46 @@ export async function runScheduled(
       })),
     );
     await drive(s, world, () => sequence.done || sequence.faulty);
-    const violations: Violation[] = [];
-    if (!world.stopped) violations.push(...(await finalRounds(world, () => drive(s, world, () => true), which)));
-    violations.push(...world.check(which));
-    // Stop at the end, after the other checks: the stop revokes everything.
-    if (!world.stopped) {
-      const before = world.ops.length;
-      world.run({ t: "stop" }, run.length);
-      await drive(s, world, () => true);
-      violations.push(...world.checkS1(which, world.ops.slice(before)));
-      if (which.has("S6")) violations.push(...world.checkS6());
-    }
-    return { violations: dedupe(violations), world };
+    const violations = await closingRounds(world, () => drive(s, world, () => true), which);
+    return { violations, world };
   } finally {
     world.dispose();
   }
 }
 
 /**
+ * What follows the events, once they have settled. When the events stopped the plugin: S1-lost at
+ * the stop, then the plugin starts anew on the same data, as after a restart, so the checks below
+ * run for such runs too. Then the final rounds and every check, then a stop of its own, checked
+ * for S1 (the stop revokes everything, so it comes last). S7 is checked after every settle.
+ */
+export async function closingRounds(
+  world: World,
+  settle: () => Promise<void>,
+  which: Set<Invariant>,
+): Promise<Violation[]> {
+  const out: Violation[] = [];
+  if (which.has("S7")) out.push(...world.checkS7());
+  if (world.stopped) {
+    if (which.has("S1-lost")) out.push(...world.checkLost(true));
+    world.calm();
+    world.restart();
+    await settle();
+    if (which.has("S7")) out.push(...world.checkS7());
+  }
+  out.push(...(await finalRounds(world, settle, which)));
+  out.push(...world.check(which));
+  const before = world.ops.length;
+  world.run({ t: "stop" }, 1000);
+  await settle();
+  out.push(...world.checkS1(which, world.ops.slice(before)));
+  if (which.has("S6")) out.push(...world.checkS6());
+  return dedupe(out);
+}
+
+/**
  * Once all has settled and Infisical answers again: one launch per project (S2-latest), then the
- * checks for leftovers get their turn (S1-lost), then the renewal round (S5-renew).
+ * checks for leftovers get their turn (S1-lost), then the renewal round (S5-renew). S7 after each.
  */
 export async function finalRounds(
   world: World,
@@ -1309,14 +1458,18 @@ export async function finalRounds(
   which: Set<Invariant>,
 ): Promise<Violation[]> {
   const out: Violation[] = [];
+  const s7 = () => (which.has("S7") ? world.checkS7() : []);
   world.calm();
   const probes = await world.probe(settle);
   if (which.has("S2-latest")) out.push(...world.checkLatest(probes));
-  if (which.has("S1-lost") || which.has("S5-renew")) {
+  out.push(...s7());
+  if (which.has("S1-lost") || which.has("S5-renew") || which.has("S7")) {
     await world.leftoverRounds(settle);
     if (which.has("S1-lost")) out.push(...world.checkLost());
+    out.push(...s7());
     const renew = await world.renewalRound(settle);
     if (which.has("S5-renew")) out.push(...renew);
+    out.push(...s7());
   }
   return out;
 }
