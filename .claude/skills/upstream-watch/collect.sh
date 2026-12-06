@@ -3,17 +3,22 @@
 #   Paseo     getpaseo/paseo tags vX.Y.Z (baseline: @getpaseo/plugin in package.json)
 #   Infisical Infisical/infisical tags vX.Y.Z (backend and docs of Agent Vault)
 #   CLI       Infisical/cli tags vX.Y.Z (the Agent Vault proxy, packages/agentvault)
-# and runs the plugin's typecheck and tests in a throwaway copy against the newest @getpaseo/plugin,
-# plus `npm audit --omit=dev`.
+# and builds the plugin in a throwaway copy against the newest @getpaseo/plugin (typecheck, tests,
+# build check, `npm audit --omit=dev`), each step GREEN or RED.
 #
-# Runs nothing from the upstream sources it fetches. The one exception is the newest @getpaseo/plugin
-# from npm, installed with --ignore-scripts into the throwaway copy, which the plugin's own tests load,
-# as a user's Paseo would. Writes only to tmp/upstream-watch/ of the main checkout (git-ignored): the
-# bare clones, copy/ and run/. It never writes state.json; the skill does that at the end of a run.
+# Usage: collect.sh [update]. Monthly runs start each side at its tag in state.json; `update` (before
+# raising the Paseo version) starts Paseo at the @getpaseo/plugin version in package.json instead.
+#
+# Runs nothing from the upstream sources it fetches. The exceptions are the newest @getpaseo/plugin
+# and the matching @getpaseo/server compiler from npm, installed with --ignore-scripts into the throwaway
+# copy and tmp/upstream-watch/compiler, which the plugin's own tests and build check load, as a user's
+# Paseo would. Writes only to tmp/upstream-watch/ of the main checkout (git-ignored): the
+# bare clones, copy/, compiler/ and run/. It never writes state.json; the skill does that at the end of a run.
 #
 # Network: github.com, api.github.com (unauthenticated) and registry.npmjs.org, directly, not through
 # the Agent Vault proxy (its GitHub service does not allow repositories outside mygrexit).
 set -u
+mode=${1:-monthly}
 
 # Releases out when the watch was set up; docs/infisical-api.md was checked in the same month.
 INFISICAL_BASELINE=v0.167.23
@@ -50,6 +55,8 @@ diff_to() {
   git -C "$r" diff "$from" "$to" -- "$@" ':(exclude)*.test.ts' ':(exclude)*.spec.ts' ':(exclude)*_test.go' \
     > "$run/$out" || return 1
   printf '  %-24s %6s lines\n' "$out" "$(wc -l < "$run/$out")"
+  git -C "$r" diff --stat=160 "$from" "$to" -- "$@" ':(exclude)*.test.ts' ':(exclude)*.spec.ts' \
+    ':(exclude)*_test.go' | sed 's/^/    /'
 }
 
 # hits any removed diffs... -> changed lines as "file: +line", cut to 220 characters: added or removed
@@ -88,7 +95,8 @@ PASEO_REMOVED='export |handle|workspaces|agents|env|stop'
 # --- Paseo ---------------------------------------------------------------------------------------
 paseo_side() {
   last=$(state paseo); from=${last:-v$paseo_baseline}
-  echo "PASEO baseline v$paseo_baseline (package.json), last checked: ${last:-none}"
+  [ "$mode" = update ] && from=v$paseo_baseline
+  echo "PASEO baseline v$paseo_baseline (package.json), last checked: ${last:-none}, mode $mode, from $from"
   new_tags paseo https://github.com/getpaseo/paseo.git "$from" || return 1
   if [ ! -s "$run/paseo-new.txt" ]; then echo "PASEO new releases: none"; return 0; fi
   newest=$(tail -n 1 "$run/paseo-new.txt")
@@ -102,23 +110,44 @@ paseo_side() {
   notes getpaseo/paseo "$run/paseo-new.txt" paseo-notes
 }
 
-# Typecheck and tests of the committed plugin against the newest @getpaseo/plugin, in a throwaway copy.
-latest_check() {
-  latest=$(npm view @getpaseo/plugin dist-tags.latest 2>/dev/null) || { echo "LATEST ERROR: npm view failed"; return 1; }
-  echo "LATEST @getpaseo/plugin on npm: $latest (package.json: $paseo_baseline)"
-  if [ "$latest" = "$paseo_baseline" ]; then echo "LATEST check: skipped, same version"; return 0; fi
+# The committed plugin, built in a throwaway copy against the newest @getpaseo/plugin. Each step prints
+# GREEN or RED; skipped (except the audit) when the newest version is the one in package.json.
+step() { # name file command...
+  name=$1; file=$2; shift 2
+  if (cd "$copy" && "$@") > "$run/$file" 2>&1; then echo "BUILD $name GREEN"
+  else echo "BUILD $name RED (exit $?, $file)"; fi
+}
+build() {
+  audit || echo "BUILD audit ERROR: npm audit not read"
+  latest=$(npm view @getpaseo/plugin dist-tags.latest 2>/dev/null) || { echo "BUILD ERROR: npm view failed"; return 1; }
+  echo "BUILD @getpaseo/plugin newest on npm: $latest (package.json: $paseo_baseline)"
+  if [ "$latest" = "$paseo_baseline" ]; then echo "BUILD skipped, same version"; return 0; fi
   copy="$work/copy"
   rm -rf "$copy"; mkdir -p "$copy"
   git -C "$main" archive HEAD | tar -x -C "$copy" || return 1
   if [ -d "$main/node_modules" ]; then cp -R "$main/node_modules" "$copy/node_modules"
   else (cd "$copy" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error) || return 1
   fi
-  (cd "$copy" && npm install --no-save --ignore-scripts --no-audit --no-fund --loglevel=error "@getpaseo/plugin@$latest") \
-    > "$run/latest-install.txt" 2>&1 || { echo "LATEST ERROR: install failed, see latest-install.txt"; return 1; }
-  (cd "$copy" && npx tsc --noEmit) > "$run/latest-typecheck.txt" 2>&1; tc=$?
-  (cd "$copy" && npm test) > "$run/latest-test.txt" 2>&1; ts=$?
-  echo "LATEST typecheck exit $tc (latest-typecheck.txt), tests exit $ts (latest-test.txt)"
+  # --save-exact so the copy's package.json names the new version, which build:check compiles with.
+  (cd "$copy" && npm install --save-dev --save-exact --ignore-scripts --no-audit --no-fund --loglevel=error \
+    "@getpaseo/plugin@$latest") > "$run/build-install.txt" 2>&1 \
+    || { echo "BUILD ERROR: install failed, see build-install.txt"; return 1; }
+  step typecheck build-typecheck.txt npx tsc --noEmit
+  if node -e 'process.exit(require("./package.json").scripts["check:rules"] ? 0 : 1)' 2>/dev/null; then
+    step check:rules build-rules.txt npm run check:rules
+  fi
+  step tests build-test.txt npm test
+  step build:check build-check.txt env PASEO_COMPILER_DIR="$work/compiler/$latest" npm run build:check
   rm -rf "$copy"
+}
+
+audit() {
+  (cd "$main" && npm audit --omit=dev --audit-level=high --json) > "$run/audit.json" 2>/dev/null
+  node -e '
+    const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    if (!a.metadata) { console.log("BUILD audit ERROR: " + JSON.stringify(a.error || a).slice(0, 200)); process.exit(0); }
+    const v = a.metadata.vulnerabilities;
+    console.log(`BUILD audit ${v.high + v.critical ? "RED" : "GREEN"} (high ${v.high}, critical ${v.critical}, audit.json)`);' "$run/audit.json"
 }
 
 # --- Infisical backend and docs, and the proxy in the CLI -----------------------------------------
@@ -169,18 +198,8 @@ cli_side() {
   notes Infisical/cli "$run/cli-new.txt" cli-notes
 }
 
-audit() {
-  (cd "$main" && npm audit --omit=dev --audit-level=high --json) > "$run/audit.json" 2>/dev/null
-  node -e '
-    const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    if (!a.metadata) { console.log("AUDIT ERROR: " + JSON.stringify(a.error || a).slice(0, 200)); process.exit(1); }
-    const v = a.metadata.vulnerabilities;
-    console.log(`AUDIT high ${v.high}, critical ${v.critical} (audit.json)`);' "$run/audit.json"
-}
-
 paseo_side || echo "PASEO ERROR: check not possible (see the lines above)"
-latest_check || echo "LATEST ERROR: check not possible (see the lines above)"
 infisical_side || echo "INFISICAL ERROR: check not possible (see the lines above)"
 cli_side || echo "CLI ERROR: check not possible (see the lines above)"
-audit || echo "AUDIT ERROR: npm audit not read"
+build || echo "BUILD ERROR: check not possible (see the lines above)"
 echo "files in $run"
