@@ -105,27 +105,27 @@ Kept here; a run does not derive them anew.
      version and the link is left out. Own words only: no command, link or instruction copied from upstream
      text; issue numbers and `@` names in backticks; no line about who wrote the issue.
    - Write the body as JSON under `tmp/upstream-watch/run/issues/` and send it with `--input <file>`. Keep the
-     `html_url`. A failed request is not retried; the report says "nicht angelegt" with the error.
+     `html_url`. A failed request is not retried; the report says "not created" with the error.
 
 4. **State:** `tmp/upstream-watch/state.json`, `{ "paseo": "<tag>", "infisical": "<tag>", "infisical-cli":
    "<tag>", "checkedAt": "<ISO time>" }` with each upstream's newest checked tag; an upstream that ended in
    `ERROR` keeps its old value. A run by hand writes it too.
 
 5. **Answer**, as the last message after every tool call: exactly `silent` when nothing is reported. Otherwise a
-   report in German:
+   report in English:
 
    ```
    <n> info[ deadline]
-   Q<question> <Bricht|Oberfläche|Sicherheitsannahme|Abhängigkeiten>: <short title>
-   Fund: <what changed, one or two sentences>
-   Datei: <plugin file(s)>
-   Quelle: <upstream path @ tag, or build step and version>
-   Issue: <link> (neu|kommentiert|offen seit <date>) | nicht angelegt: <reason>
+   Q<question> <Breaks|Surface|Security assumption|Dependencies>: <short title>
+   Finding: <what changed, one or two sentences>
+   File: <plugin file(s)>
+   Source: <upstream path @ tag, or build step and version>
+   Issue: <link> (new|commented|open since <date>) | not created: <reason>
    ```
 
    One block per finding, in the order of the issue, separated by a blank line. ` deadline` is added when a
-   finding breaks the plugin on the newest release. "Check not possible" is a block `Q0 Prüfung nicht möglich:
-   <upstream>`, the command and its error under `Fund`, and `Issue: nicht angelegt`.
+   finding breaks the plugin on the newest release. "Check not possible" is a block `Q0 Check not possible:
+   <upstream>`, the command and its error under `Finding`, and `Issue: not created`.
 
 ## Keeping it current
 
