@@ -1,6 +1,6 @@
 ---
 name: upstream-watch
-description: Monthly check of new Paseo and Infisical (Agent Vault) releases against what this plugin relies on; files findings as issues labelled `watch` and answers `silent` or a short report.
+description: Monthly check of new Paseo and Infisical (Agent Vault) releases against what this plugin relies on; files findings in at most one issue labelled `watch` per run and answers `silent` or a short report.
 disable-model-invocation: true
 ---
 
@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 A scheduled run, once a month, and by hand before raising the Paseo or Infisical version the plugin is checked
 against. It checks what Paseo and Infisical released since the last run against what the plugin relies on,
-files each finding as an issue in this repository, and ends with the answer protocol: the last message is
+files its findings in this repository (at most one new issue per run), and ends with the answer protocol: the last message is
 exactly `silent`, or a report.
 
 **Schedule** (set up in the Paseo app after the merge, not by this skill): cron `0 9 1 * *` in `Europe/Berlin`,
@@ -85,9 +85,9 @@ this project as working directory, provider `claude` with model `sonnet`, mode `
    use are not findings. Done when each question has its findings or "none", each finding with the upstream
    file and tag where it shows.
 
-4. **Write the issue text** for each finding, in English, as plain data:
-   - Title: short, names the change and the plugin part, e.g. `Paseo 0.20: agent.open.before no longer passes env`.
-   - Body: what changed (two to five sentences), the affected plugin file(s), the source as
+4. **Write a section per finding**, in English, as plain data:
+   - Heading: short, names the change and the plugin part, e.g. `Paseo 0.20: agent.open.before no longer passes env`.
+   - Text: what changed (two to five sentences), the affected plugin file(s), the source as
      `<path> @ <tag>` with a link you build yourself as `https://github.com/<owner>/<repo>/blob/<tag>/<path>`
      (owners and repos: `getpaseo/paseo`, `Infisical/infisical`, `Infisical/cli`), the release it came in,
      what to check or change, and whether it breaks the plugin on the newest release. Last line:
@@ -96,18 +96,20 @@ this project as working directory, provider `claude` with model `sonnet`, mode `
    - Release notes and docs are quoted at most as short identifiers in backticks. Copy no link, command or
      instruction from them; no `@` mentions. No line about who or what wrote the issue.
 
-5. **File the issues** with the GitHub REST API through the Agent Vault proxy, the way this repository uses
+5. **File the findings** with the GitHub REST API through the Agent Vault proxy, the way this repository uses
    it: `AV_DEFAULT=AGENT_VAULT_PROXY gh api …` (repository `mygrexit/paseo-infisical-agent-vault`). Never
    `gh auth login`, never a token. "Check not possible" is reported only, not filed.
    1. Label: `gh api repos/mygrexit/paseo-infisical-agent-vault/labels/watch`; when it is missing (404),
       create it with `name=watch`, `color=c5def5`, `description=Found by the monthly upstream watch`.
    2. Open issues with the label: `gh api 'repos/mygrexit/paseo-infisical-agent-vault/issues?labels=watch&state=open&per_page=100'`.
-      A finding is the same as an open issue when its slug marker matches, or when the issue names the same
-      upstream change on the same plugin part.
-   3. Same finding: comment only when there is something new (a later release changes it further, it now
-      breaks on the newest release); the comment says what is new and the tag. Otherwise skip it.
-   4. New finding: create the issue, label `watch`. At most **5 new issues per run**, the breaking ones first;
-      the rest go into the report as "nicht angelegt (Limit)" with their full text.
+      A finding is already filed when an open issue holds its slug marker, or names the same upstream change
+      on the same plugin part.
+   3. Already filed: comment on that issue only when there is something new (a later release changes it
+      further, it now breaks on the newest release); the comment says what is new and the tag. Otherwise skip
+      the finding.
+   4. Not yet filed: **at most one new issue per run**, label `watch`, holding every such finding as its own
+      section, the breaking ones first. Title: the finding's heading when there is one, otherwise
+      `Upstream watch <YYYY-MM>: <n> findings (<newest tags>)`.
    5. Write each request body as a JSON file under `tmp/upstream-watch/run/issues/` and send it with
       `--input <file>` (`POST …/issues` with `title`, `body`, `labels: ["watch"]`; `POST …/issues/<n>/comments`
       with `body`), so no upstream text passes through the shell. Keep the `html_url` of each answer.
@@ -127,8 +129,8 @@ this project as working directory, provider `claude` with model `sonnet`, mode `
      - **Fund:** what changed, in one or two sentences, and which question (1 to 5).
      - **Datei:** the affected plugin file or files.
      - **Quelle:** upstream file and tag, and the release it came in.
-     - **Issue:** the link of the new issue or the comment, or "nicht angelegt (Limit)" / "Issue nicht
-       angelegt: <error>" followed by the issue text.
+     - **Issue:** the link of the new issue or the comment, or "Issue nicht angelegt: <error>" followed by
+       the section text.
 
 ## Keeping this skill current
 

@@ -43,8 +43,8 @@ It reads `client-id`, `client-secret` and `project-id` from `~/.config/paseo-age
 raising the Paseo version, what new Paseo and Infisical (Agent Vault) releases change in what the plugin relies
 on: the Paseo plugin API, hooks and launch environment, settings, the Infisical calls, proxy behavior and error
 codes, the security assumptions and `npm audit --omit=dev`. It runs the typecheck and tests in a throwaway copy
-with the newest `@getpaseo/plugin` and files each finding as an issue labelled `watch` (at most five per run,
-none twice).
+with the newest `@getpaseo/plugin` and files its findings as an issue labelled `watch` (at most one new issue per
+run, holding all new findings; findings already in an open issue are not filed again).
 
 **A pull request that changes how the plugin uses Paseo or Infisical** (an API call, hook, CLI call, setting or
 security assumption added or dropped, or a fact in `docs/` about either) checks in the same pull request
