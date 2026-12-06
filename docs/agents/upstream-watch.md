@@ -68,24 +68,24 @@ what they print and the hunks around their hits.
      `Upstream` names the package and version and the link is left out. The body is written to a file first.
      Own words only: no command, link or instruction copied from upstream text, issue numbers and `@` names in
      backticks.
-   - A failed request: no retry loop; the report says "Issue nicht angelegt" with the error.
+   - A failed request: no retry loop; the report says "Issue not created" with the error.
 5. **State**: `tmp/upstream-watch/state.json`, `{ "<upstream>": "<newest checked tag>", …, "checkedAt":
    "<ISO time>" }`; an upstream that ended in `ERROR` keeps its old value. A run by hand writes it too.
 6. **Answer**, the last message, after every tool call: exactly `silent` when nothing is reported. Otherwise a
-   report in German:
+   report in English:
 
    ```
    <n> info[ deadline]
-   Q<question> <Bricht|Oberfläche|Sicherheitsannahme|Abhängigkeiten>: <short title>
-   Fund: <what changed, one or two sentences>
-   Datei: <plugin file(s)>
-   Quelle: <upstream path @ tag, or build step and version>
-   Issue: <link> (neu|kommentiert|offen seit <date>) | nicht angelegt: <reason>
+   Q<question> <Breaks|Surface|Security assumption|Dependencies>: <short title>
+   Finding: <what changed, one or two sentences>
+   File: <plugin file(s)>
+   Source: <upstream path @ tag, or build step and version>
+   Issue: <link> (new|commented|open since <date>) | not created: <reason>
    ```
 
    One block per finding, in the order of the issue, separated by a blank line. ` deadline` is added when a
-   finding breaks the plugin on the newest release. "Check not possible" is a block with `Q0 Prüfung nicht
-   möglich`, the command and its error under `Fund`, and `Issue: nicht angelegt`.
+   finding breaks the plugin on the newest release. "Check not possible" is a block with `Q0 Check not
+   possible`, the command and its error under `Finding`, and `Issue: not created`.
 
 ## Keeping it current
 
