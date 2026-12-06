@@ -2,11 +2,13 @@
 # Collects what changed upstream since the last run, for the upstream-watch skill:
 #   Paseo     getpaseo/paseo tags vX.Y.Z (baseline: @getpaseo/plugin in package.json)
 #   Infisical Infisical/infisical tags vX.Y.Z (backend and docs of Agent Vault)
-#   CLI       Infisical/cli tags vX.Y.Z (the Agent Vault proxy, packages/agentvault)
-# and builds the plugin in a throwaway copy against the newest @getpaseo/plugin (typecheck, tests,
-# build check, `npm audit --omit=dev`), each step GREEN or RED.
+#   Infisical-CLI Infisical/cli tags vX.Y.Z (the Agent Vault proxy, packages/agentvault)
+# and builds the plugin in a throwaway copy against the newest @getpaseo/plugin (install, typecheck,
+# check:rules when present, tests, build check, `npm audit --omit=dev`), each step `GREEN <step>` or
+# `RED <step>`. An upstream that cannot be read prints `<UPSTREAM> ERROR` (PASEO, INFISICAL,
+# INFISICAL-CLI); a failure of the copy itself prints `BUILD ERROR`.
 #
-# Usage: collect.sh [update]. Monthly runs start each side at its tag in state.json; `update` (before
+# Usage: collect.sh [update]. Monthly runs start each upstream at its tag in state.json; `update` (before
 # raising the Paseo version) starts Paseo at the @getpaseo/plugin version in package.json instead.
 #
 # Runs nothing from the upstream sources it fetches. The exceptions are the newest @getpaseo/plugin
@@ -111,15 +113,15 @@ paseo_side() {
 }
 
 # The committed plugin, built in a throwaway copy against the newest @getpaseo/plugin. Each step prints
-# GREEN or RED; skipped (except the audit) when the newest version is the one in package.json.
+# `GREEN <step>` or `RED <step>`; skipped (except the audit) when the newest version is the one in package.json.
 step() { # name file command...
   name=$1; file=$2; shift 2
-  if (cd "$copy" && "$@") > "$run/$file" 2>&1; then echo "BUILD $name GREEN"
-  else echo "BUILD $name RED (exit $?, $file)"; fi
+  if (cd "$copy" && "$@") > "$run/$file" 2>&1; then echo "GREEN $name"
+  else echo "RED $name (exit $?, $file)"; return 1; fi
 }
 build() {
-  audit || echo "BUILD audit ERROR: npm audit not read"
-  latest=$(npm view @getpaseo/plugin dist-tags.latest 2>/dev/null) || { echo "BUILD ERROR: npm view failed"; return 1; }
+  audit
+  latest=$(npm view @getpaseo/plugin dist-tags.latest 2>/dev/null) || { echo "PASEO ERROR: npm view @getpaseo/plugin failed (registry.npmjs.org)"; return 0; }
   echo "BUILD @getpaseo/plugin newest on npm: $latest (package.json: $paseo_baseline)"
   if [ "$latest" = "$paseo_baseline" ]; then echo "BUILD skipped, same version"; return 0; fi
   copy="$work/copy"
@@ -129,15 +131,14 @@ build() {
   else (cd "$copy" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error) || return 1
   fi
   # --save-exact so the copy's package.json names the new version, which build:check compiles with.
-  (cd "$copy" && npm install --save-dev --save-exact --ignore-scripts --no-audit --no-fund --loglevel=error \
-    "@getpaseo/plugin@$latest") > "$run/build-install.txt" 2>&1 \
-    || { echo "BUILD ERROR: install failed, see build-install.txt"; return 1; }
-  step typecheck build-typecheck.txt npx tsc --noEmit
+  step install build-install.txt npm install --save-dev --save-exact --ignore-scripts --no-audit --no-fund \
+    --loglevel=error "@getpaseo/plugin@$latest" || { rm -rf "$copy"; return 0; }
+  step typecheck build-typecheck.txt npx tsc --noEmit || true
   if node -e 'process.exit(require("./package.json").scripts["check:rules"] ? 0 : 1)' 2>/dev/null; then
-    step check:rules build-rules.txt npm run check:rules
+    step check:rules build-rules.txt npm run check:rules || true
   fi
-  step tests build-test.txt npm test
-  step build:check build-check.txt env PASEO_COMPILER_DIR="$work/compiler/$latest" npm run build:check
+  step tests build-test.txt npm test || true
+  step build:check build-check.txt env PASEO_COMPILER_DIR="$work/compiler/$latest" npm run build:check || true
   rm -rf "$copy"
 }
 
@@ -145,9 +146,9 @@ audit() {
   (cd "$main" && npm audit --omit=dev --audit-level=high --json) > "$run/audit.json" 2>/dev/null
   node -e '
     const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    if (!a.metadata) { console.log("BUILD audit ERROR: " + JSON.stringify(a.error || a).slice(0, 200)); process.exit(0); }
+    if (!a.metadata) { console.log("BUILD ERROR: audit not read: " + JSON.stringify(a.error || a).slice(0, 200)); process.exit(0); }
     const v = a.metadata.vulnerabilities;
-    console.log(`BUILD audit ${v.high + v.critical ? "RED" : "GREEN"} (high ${v.high}, critical ${v.critical}, audit.json)`);' "$run/audit.json"
+    console.log(`${v.high + v.critical ? "RED" : "GREEN"} audit (high ${v.high}, critical ${v.critical}, audit.json)`);' "$run/audit.json"
 }
 
 # --- Infisical backend and docs, and the proxy in the CLI -----------------------------------------
@@ -182,24 +183,24 @@ infisical_side() {
 }
 
 cli_side() {
-  last=$(state cli); from=${last:-$CLI_BASELINE}
-  echo "CLI baseline $CLI_BASELINE, last checked: ${last:-none}"
-  new_tags cli https://github.com/Infisical/cli.git "$from" || return 1
-  if [ ! -s "$run/cli-new.txt" ]; then echo "CLI new releases: none"; return 0; fi
-  newest=$(tail -n 1 "$run/cli-new.txt")
-  echo "CLI new releases: $(tr '\n' ' ' < "$run/cli-new.txt")"
-  echo "CLI range $from..$newest, newest: $newest"
-  diff_to cli "$from" "$newest" cli-proxy.diff \
+  last=$(state infisical-cli); from=${last:-$CLI_BASELINE}
+  echo "INFISICAL-CLI baseline $CLI_BASELINE, last checked: ${last:-none}"
+  new_tags infisical-cli https://github.com/Infisical/cli.git "$from" || return 1
+  if [ ! -s "$run/infisical-cli-new.txt" ]; then echo "INFISICAL-CLI new releases: none"; return 0; fi
+  newest=$(tail -n 1 "$run/infisical-cli-new.txt")
+  echo "INFISICAL-CLI new releases: $(tr '\n' ' ' < "$run/infisical-cli-new.txt")"
+  echo "INFISICAL-CLI range $from..$newest, newest: $newest"
+  diff_to infisical-cli "$from" "$newest" infisical-cli-proxy.diff \
     packages/agentvault ':(exclude)packages/agentvault/llm_*' ':(exclude)packages/agentvault/mcp_*' \
     ':(exclude)packages/agentvault/skill*' ':(exclude)packages/agentvault/session_log*' \
     'packages/cmd/agent_vault*.go' || return 1
-  hits "$INFISICAL_ANY" "$INFISICAL_REMOVED" "$run/cli-proxy.diff" > "$run/cli-hits.txt"
-  printf '  %-24s %6s lines\n' cli-hits.txt "$(wc -l < "$run/cli-hits.txt")"
-  notes Infisical/cli "$run/cli-new.txt" cli-notes
+  hits "$INFISICAL_ANY" "$INFISICAL_REMOVED" "$run/infisical-cli-proxy.diff" > "$run/infisical-cli-hits.txt"
+  printf '  %-24s %6s lines\n' infisical-cli-hits.txt "$(wc -l < "$run/infisical-cli-hits.txt")"
+  notes Infisical/cli "$run/infisical-cli-new.txt" infisical-cli-notes
 }
 
 paseo_side || echo "PASEO ERROR: check not possible (see the lines above)"
 infisical_side || echo "INFISICAL ERROR: check not possible (see the lines above)"
-cli_side || echo "CLI ERROR: check not possible (see the lines above)"
+cli_side || echo "INFISICAL-CLI ERROR: check not possible (see the lines above)"
 build || echo "BUILD ERROR: check not possible (see the lines above)"
 echo "files in $run"

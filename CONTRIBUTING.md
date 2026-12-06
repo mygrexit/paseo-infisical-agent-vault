@@ -43,8 +43,8 @@ It reads `client-id`, `client-secret` and `project-id` from `~/.config/paseo-age
 raising the Paseo version, what new Paseo and Infisical (Agent Vault) releases change in what the plugin relies
 on: the Paseo plugin API, hooks and launch environment, settings, the Infisical calls, proxy behavior and error
 codes, the security assumptions and `npm audit --omit=dev`. It runs the typecheck, tests and build check in a
-throwaway copy with the newest `@getpaseo/plugin` and files its findings as an issue labelled `watch` (at most one
-new issue per run, holding all new findings; findings already in an open issue are not filed again). It follows
+throwaway copy with the newest `@getpaseo/plugin` and files its findings as an issue labelled `watch` and `needs-triage`
+(one new issue per run, holding all new findings; findings already in an open issue are not filed again). It follows
 the standard shared with paseo-switchboard, [docs/agents/upstream-watch.md](docs/agents/upstream-watch.md), which
 changes in both repositories at once or not at all.
 
