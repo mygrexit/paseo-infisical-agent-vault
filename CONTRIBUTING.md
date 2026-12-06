@@ -7,16 +7,35 @@ npm test
 npm run build:check   # builds with Paseo's own compiler; installs it once into ~/.cache/paseo-compiler
 ```
 
-CI runs the same checks on every pull request, repeats the timing-dependent tests, runs the random tests with a
-new seed (printed in the log as `FC_SEED`).
+CI runs the same checks on every pull request, repeats the timing-dependent tests and runs the random tests with
+a new seed (printed in the log as `FC_SEED`).
 
 Keep pull requests small, with a short, neutral description of what changed and why. Once a pull request is
 ready to merge, add follow-ups as a new pull request rather than pushing to it.
 
+The tests run without network against a stand-in for the Infisical API (`test/mock-infisical.ts`).
+[docs/infisical-api.md](docs/infisical-api.md) lists the Infisical behavior the plugin relies on, as checked
+against Infisical Cloud.
 [docs/invariants.md](docs/invariants.md) lists the invariants the tests check, each with its test, and how to
 run the random tests with other seeds.
 [docs/review.md](docs/review.md) is the prompt for an outside review and the rules that decide which findings
 are fixed before a release.
+
+## Checking against a real Infisical
+
+`npm run smoke` checks the Infisical behavior the plugin relies on against a real Infisical and proxy: login, service list, a session with
+one whole bundle, a request the proxy brokers and one it refuses, the host conflict between two services, and
+revocation. Use a test identity with test bundles; the script revokes every session it opens and never prints
+tokens or secrets.
+
+```bash
+SMOKE_INFISICAL_URL=https://eu.infisical.com \
+SMOKE_PROXY_URL=https://proxy.example.com:17324 \
+npm run smoke
+```
+
+It reads `client-id`, `client-secret` and `project-id` from `~/.config/paseo-agent-vault` (or
+`SMOKE_CREDENTIALS_DIR`). The other settings are listed at the top of [scripts/smoke.ts](scripts/smoke.ts).
 
 ## Releasing
 
