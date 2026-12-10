@@ -13,6 +13,9 @@ a new seed (printed in the log as `FC_SEED`).
 Keep pull requests small, with a short, neutral description of what changed and why. Once a pull request is
 ready to merge, add follow-ups as a new pull request rather than pushing to it.
 
+Everything on GitHub (issues, pull requests, comments, reports) is written in English, whatever language the
+chat with the owner uses.
+
 The tests run without network against a stand-in for the Infisical API (`test/mock-infisical.ts`).
 [docs/infisical-api.md](docs/infisical-api.md) lists the Infisical behavior the plugin relies on, as checked
 against Infisical Cloud.
