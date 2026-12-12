@@ -23,3 +23,6 @@
 - The fetched proxy CA is kept in one file. After the proxy URL changes, agents started before keep that path,
   which then holds the new proxy's CA; restart them. The connection test stores the CA it fetched from the
   saved proxy URL, also before the plugin has applied that URL.
+- Claude accounts: a limit is seen only after an agent's turn has failed, subagents' limits are not seen on their
+  own, the first answer after a move takes longer, and each check starts an idle account's 5-hour window. See
+  [Claude accounts](claude-accounts.md#what-is-not-reliable).

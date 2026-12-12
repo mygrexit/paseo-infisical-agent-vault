@@ -82,11 +82,25 @@ In `test/host-lock.test.ts`.
 | H3 | A serial queue runs one item at a time, in order, and goes on after a failure. | "serial queue: one item at a time, in order, failures do not stop it" |
 | H4 | `latest()` never joins a read that began before it was called; reads never overlap; callers waiting together share the queued read. | "shared read: latest() never joins a read that began before it; reads never overlap" |
 
+## Claude accounts (`shared/claude-model.ts`, `server/claude-accounts.ts`)
+
+Property tests in `test/claude.model.test.ts`; the plugin tests in `test/claude.plugin.test.ts` run the real
+request against a stand-in gateway (a local HTTP server). See [Claude accounts](claude-accounts.md).
+
+| ID | Invariant | Test |
+|---|---|---|
+| C1 | A check goes only to the gateway address of the settings, follows no redirect and carries a placeholder token; a reading holds numbers and an error kind, never text of the answer, a request ID or a token, also on disk. | "C1: a check goes only to the gateway address, as Claude Code asks, with a placeholder token, and keeps no text", "C1: no gateway address, no check; a redirect is not followed", "C1: a check's answer: numbers from Anthropic's headers, else the error the answer shows", "C1: a reading holds no text of the answer, whatever the headers say" |
+| C2 | A move whose agent cannot be opened again or told to go on is still logged, as not continued; the record holds no text of the agent. | "C2: an agent that cannot be opened again or told to go on is listed as not continued; the record holds no text of it" |
+| C3 | Only names of the pattern `^[a-z0-9-]{1,32}$` reach the settings, the gateway address and `CLAUDE_GATEWAY_ACCOUNT`; the open hook sets the project's account over the active one, and nothing for another provider, a history view or an untrusted workspace. | "C3: only names of the pattern go into the settings, the address and the variable", "C3: the open hook sets the account: the project's own over the active one; nothing for another provider, a history view or an untrusted workspace" |
+| C4 | The recommendation, and with it every automatic choice, never picks an account that is flagged, at its limit, failing, unchecked for 30 minutes or within 7 days of its token's end. | "C4: the recommendation never picks an account that is flagged, full, failing, unchecked or about to lose its token", "C4: a flagged account is never switched to; with no account left, nothing moves and the notice says which is free first" |
+| C5 | An agent is moved only with automatic switching on, only off an account at its limit, at most once in 30 minutes, and never to the account it is on. | "C5: a switch only with automatic switching on, only off a full account, at most once per cooldown, never to the same account", "C5: a failed turn at the limit moves the agent, opens it again and tells it to go on; not again within the cooldown" |
+| C6 | Paseo's usage list gets one card per listed account and the agent's own account in its popover, with the two limits, their pace, *Active* and the token's end, or the error text instead of numbers. | "C6: Paseo's usage cards: every account, the agent's own in its popover, numbers with pace, Active and the token's end" |
+
 ## Other seeds and replaying a failure
 
 The random tests take `FC_SEED` and `FC_RUNS` from the environment. Defaults: seed 20261203 and 400 runs in
 `test/assignment.properties.test.ts` and `test/session.model.test.ts`, seed 42 and 300 runs in
-`test/draft.test.ts`.
+`test/draft.test.ts`, seed 20261211 and 400 runs in `test/claude.model.test.ts`.
 
 ```bash
 FC_SEED=1 FC_RUNS=1000 node --import tsx --test test/session.model.test.ts

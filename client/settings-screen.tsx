@@ -115,7 +115,7 @@ function clock(iso: string): string {
 }
 
 /** The page's headline: one word on the pill, the reason or the reach under it. */
-function headline(
+export function headline(
   cat: CatalogResult | undefined,
   failed: Error | null,
 ): { label: string; hint: string; tone: Tone; pill: string } {

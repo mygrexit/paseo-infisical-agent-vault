@@ -41,6 +41,8 @@ import { HostLock, SerialQueue } from "./host-lock";
 import { fetchProxyCa, ProxyCaStore, type FetchedCa } from "./proxy-ca";
 import { sameList, SessionManager, VaultUnavailableError, type LiveSession, type VaultApi } from "./sessions";
 import { UntrustedStore } from "./untrusted-store";
+import { ACCOUNT_ENV, createClaudeAccounts } from "./claude-accounts";
+import type { CheckAnswer } from "../shared/claude-model";
 
 const HOOK_BUDGET_MS = 10_000;
 const STOP_BUDGET_MS = 1_800;
@@ -68,6 +70,8 @@ export interface PluginDeps {
   timeLimit?: (ms: number, purpose: "start" | "stop") => TimeLimit;
   /** Runs `upkeep` every `ms` and returns what cancels it; replaceable for tests. */
   every?: (ms: number, upkeep: () => void) => () => void;
+  /** Replaces the request of the Claude account usage check, for tests. */
+  claudeProbe?: (url: string, signal?: AbortSignal) => Promise<CheckAnswer>;
 }
 
 /** A time limit as a signal, for work that should stop waiting once it has passed. */
@@ -181,6 +185,22 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   let credentialGeneration = 0;
   const untrusted = new UntrustedStore(dataDir);
   const workspaces = new Map<string, WorkspaceInfo>();
+  const claude = createClaudeAccounts(server, {
+    now,
+    log,
+    dataDir,
+    every: deps.every ?? every,
+    probe: deps.claudeProbe,
+    // Answered the way launches answer it; a workspace that cannot be told gets no account.
+    workspace: async (paseo, workspaceId) => {
+      try {
+        const ws = await withTimeout(resolveWorkspace(paseo, workspaceId), 5_000, "timeout");
+        return { projectId: ws.projectId, projectName: ws.projectName, untrusted: ws.untrusted };
+      } catch {
+        return null;
+      }
+    },
+  });
 
   const createApi =
     deps.createApi ??
@@ -480,13 +500,19 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
   const removers = [
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       if (request.purpose === "history") return undefined;
-      const granted = await grant(paseo, request.workspaceId, request.env);
-      if (!granted) {
-        manager.untrackAgent(request.agentId);
-        return undefined;
-      }
-      manager.trackAgent(granted.projectId, request.agentId, granted.session.id);
-      return { ...request, env: granted.env };
+      // The Claude account and the session are decided side by side; neither waits for the other.
+      const [account, granted] = await Promise.all([
+        claude.accountForOpen(paseo, request).catch((error: Error) => {
+          log(`no Claude account for agent ${request.agentId}: ${error.message}`);
+          return null;
+        }),
+        grant(paseo, request.workspaceId, request.env),
+      ]);
+      if (granted) manager.trackAgent(granted.projectId, request.agentId, granted.session.id);
+      else manager.untrackAgent(request.agentId);
+      if (!granted && !account) return undefined;
+      const env = { ...(granted?.env ?? request.env), ...(account ? { [ACCOUNT_ENV]: account } : {}) };
+      return { ...request, env };
     }),
     server.addHook("terminal.create.before", async ({ request }, { paseo }) => {
       const granted = await grant(paseo, request.workspaceId, request.env);
@@ -515,9 +541,11 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     }),
     server.addHook("agent.close.after", async ({ agent }) => {
       manager.untrackAgent(agent.id);
+      claude.untrack(agent.id);
     }),
     server.addHook("agent.archive.after", async ({ agent }) => {
       manager.untrackAgent(agent.id);
+      claude.untrack(agent.id);
     }),
   ];
 
@@ -751,9 +779,11 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       return r;
     });
     const r = await untilAborted(stopping, limit.signal, "timeout").catch(() => null);
-    // Writes under way (the proxy CA, untrusted workspaces) end before the stop does, so the next
-    // start reads them.
-    await untilAborted(Promise.all([proxyCa.idle(), untrusted.idle()]), limit.signal, "timeout").catch(() => undefined);
+    // Writes under way (the proxy CA, untrusted workspaces, Claude account checks) end before the
+    // stop does, so the next start reads them.
+    await untilAborted(Promise.all([proxyCa.idle(), untrusted.idle(), claude.stop()]), limit.signal, "timeout").catch(
+      () => undefined,
+    );
     limit.clear();
     if (!r) {
       log(

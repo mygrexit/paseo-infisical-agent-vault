@@ -1,9 +1,12 @@
 {
   "id": "agent-vault",
   "name": "Agent Vault for Infisical",
-  "description": "Short-lived Infisical Agent Vault sessions for agents and terminals, chosen per project",
+  "description": "Short-lived Infisical Agent Vault sessions for agents and terminals, chosen per project, and the Claude account each agent uses",
   "icon": "assets/icon.png",
   "media": [
+    "assets/screenshot-overview.png",
+    "assets/screenshot-claude.png",
+    "assets/screenshot-usage.png",
     "assets/screenshot-settings.png",
     "assets/screenshot-project.png"
   ],
