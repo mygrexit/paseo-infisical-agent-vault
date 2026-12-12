@@ -351,5 +351,33 @@ export function accountAtOpen(input: {
   return { account: pick.name, newOverride: { account: pick.name, from: current, until: state.until, at: now } };
 }
 
+/** An agent that stopped at its account's limit with no other account free, waiting to go on. */
+export interface Waiting {
+  projectId: string | null;
+  projectName: string | null;
+  /** The account it stopped on. */
+  from: string;
+  since: number;
+}
+
+/**
+ * The account a waiting agent goes on with now, or null while it has to wait: the account it
+ * would get as it opens, once that one has room by a check made after the limit (not merely by a
+ * reset that passed).
+ */
+export function resumeAccount(input: {
+  waiting: Waiting;
+  chosen: string | null;
+  override: Override | null;
+  autoSwitch: boolean;
+  accounts: readonly ClaudeAccount[];
+  histories: Histories;
+  now: number;
+}): string | null {
+  const { account } = accountAtOpen(input);
+  if (!account) return null;
+  return accountState(input.histories[account] ?? [], input.now).kind === "ok" ? account : null;
+}
+
 /** The window lengths, for Paseo's usage cards. */
 export const WINDOW_SECONDS = { fiveHour: FIVE_HOUR_MS / 1000, week: WEEK_MS / 1000 } as const;

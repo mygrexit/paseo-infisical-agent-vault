@@ -39,6 +39,10 @@ export const claudeStatusSchema = z.object({
     z.object({ id: z.string(), account: z.string(), expected: z.string().nullable(), projectName: z.string().nullable() }),
   ),
   switches: z.array(switchEventSchema),
+  /** Agents that stopped at a limit with no account free; they go on once one has room. */
+  waiting: z.array(
+    z.object({ agentId: z.string(), projectName: z.string().nullable(), from: z.string(), since: z.number() }),
+  ),
   /** Whether a round of checks runs now. */
   checking: z.boolean(),
   /** The server's clock, so the page reckons with the same time. */

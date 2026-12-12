@@ -28,7 +28,7 @@ const ok = (fiveHour: number, week: number, at = NOW - MINUTE): Reading => ({
 });
 
 function status(histories: ClaudeStatus["histories"], patch: Partial<ClaudeStatus> = {}): ClaudeStatus {
-  return { histories, agents: [], switches: [], checking: false, now: NOW, ...patch };
+  return { histories, agents: [], switches: [], waiting: [], checking: false, now: NOW, ...patch };
 }
 
 test("an account with room: its two limits as meters, the display name with the name under it, Active", () => {

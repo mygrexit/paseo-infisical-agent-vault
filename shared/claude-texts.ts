@@ -95,6 +95,9 @@ export function tokenText(expiresAt: number, daysLeft: number, now: number): str
 /** The message an agent gets after it was moved to another account, so it goes on where it stopped. */
 export const CONTINUE_PROMPT = "Continue.";
 
+/** What an agent left waiting at the limit does, for the notification and the tab alike. */
+export const GOES_ON_BY_ITSELF = "goes on by itself once an account has room.";
+
 /** Notifications, made on the daemon: they say how long, not at what time (see `inTime`). */
 export const notifications = {
   switched: (from: string, to: string, until: number, now: number) => ({
@@ -104,14 +107,22 @@ export const notifications = {
   allFull: (from: string, firstFree: { name: string; at: number } | null, now: number) => ({
     title: "All Claude accounts are at their limit",
     body: firstFree
-      ? `${from} is at its limit. ${firstFree.name} is free first, ${inTime(firstFree.at - now)}.`
-      : `${from} is at its limit, and no other account can be chosen.`,
+      ? `${from} is at its limit. ${firstFree.name} is free first, ${inTime(firstFree.at - now)}. The agent ${GOES_ON_BY_ITSELF}`
+      : `${from} is at its limit, and no other account can be chosen. The agent ${GOES_ON_BY_ITSELF}`,
   }),
   hint: (from: string, until: number, other: string | null, now: number) => ({
     title: `Claude account ${from} is at its limit`,
     body: other
       ? `Free again ${inTime(until - now)}. ${other} has room: choose it under Settings, Claude accounts.`
       : `Free again ${inTime(until - now)}. No other account has room right now.`,
+  }),
+  resumed: (account: string) => ({
+    title: `Agent goes on with Claude account ${account}`,
+    body: `${account} has room again, so the agent was opened again and told to go on.`,
+  }),
+  resumeFailed: (account: string) => ({
+    title: `Agent could not go on with Claude account ${account}`,
+    body: `${account} has room again, but the agent could not be opened again: open it and send a message.`,
   }),
   openWarning: (account: string, error: CheckError) => ({
     title: `Claude account ${account}: ${checkErrorShort(error)}`,

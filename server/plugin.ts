@@ -70,6 +70,8 @@ export interface PluginDeps {
   timeLimit?: (ms: number, purpose: "start" | "stop") => TimeLimit;
   /** Runs `upkeep` every `ms` and returns what cancels it; replaceable for tests. */
   every?: (ms: number, upkeep: () => void) => () => void;
+  /** Runs `run` once after `ms` and returns what cancels it; replaceable for tests. */
+  later?: (ms: number, run: () => void) => () => void;
   /** Replaces the request of the Claude account usage check, for tests. */
   claudeProbe?: (url: string, signal?: AbortSignal) => Promise<CheckAnswer>;
 }
@@ -134,6 +136,13 @@ function budget(ms: number): TimeLimit {
   return { signal: controller.signal, clear: () => clearTimeout(timer) };
 }
 
+function later(ms: number, run: () => void): () => void {
+  // Timers longer than about 24.8 days overflow; a week's reset is within that.
+  const timer = setTimeout(run, Math.min(Math.max(0, ms), 2 ** 31 - 1));
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
+
 function every(ms: number, upkeep: () => void): () => void {
   const timer = setInterval(upkeep, ms);
   timer.unref?.();
@@ -190,6 +199,7 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
     log,
     dataDir,
     every: deps.every ?? every,
+    later: deps.later ?? later,
     probe: deps.claudeProbe,
     // Answered the way launches answer it; a workspace that cannot be told gets no account.
     workspace: async (paseo, workspaceId) => {
@@ -514,18 +524,23 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
       const env = { ...(granted?.env ?? request.env), ...(account ? { [ACCOUNT_ENV]: account } : {}) };
       return { ...request, env };
     }),
+    // Every hook hands Paseo's handle to the accounts, so agents that wait across a restart can go
+    // on before the next agent hook.
     server.addHook("terminal.create.before", async ({ request }, { paseo }) => {
+      claude.seen(paseo);
       const granted = await grant(paseo, request.workspaceId, request.env);
       if (!granted) return undefined;
       manager.trackTerminal(granted.projectId, granted.session.id);
       return { ...request, env: granted.env };
     }),
     server.addHook("command.run.before", async ({ request }, { paseo }) => {
+      claude.seen(paseo);
       const granted = await grant(paseo, request.workspaceId, request.env);
       if (!granted) return undefined;
       return { ...request, env: granted.env };
     }),
     server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
+      claude.seen(paseo);
       if ((workspace as { untrusted?: boolean }).untrusted !== true) return;
       // Remember it across restarts in two places; Paseo tells plugins only at creation.
       const [file, metadata] = await Promise.allSettled([
@@ -539,13 +554,15 @@ export function createPlugin(server: PluginServerContext, deps: PluginDeps = {})
         );
       }
     }),
-    server.addHook("agent.close.after", async ({ agent }) => {
+    server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+      claude.seen(paseo);
       manager.untrackAgent(agent.id);
       claude.untrack(agent.id);
     }),
-    server.addHook("agent.archive.after", async ({ agent }) => {
+    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
+      claude.seen(paseo);
       manager.untrackAgent(agent.id);
-      claude.untrack(agent.id);
+      claude.forget(agent.id);
     }),
   ];
 
