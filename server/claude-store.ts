@@ -1,9 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { HISTORY_LENGTH, type Override, type Reading, type Waiting } from "../shared/claude-model";
+import { HISTORY_LENGTH, type ModelChecks, type Override, type Reading, type Waiting } from "../shared/claude-model";
 import { accountNameSchema } from "../shared/claude-settings";
-import { readingSchema, switchEventSchema, type SwitchEvent } from "../shared/claude-rpc";
+import { modelIdSchema, readingSchema, switchEventSchema, type SwitchEvent } from "../shared/claude-rpc";
 import { ensurePrivateDir, writeFileAtomic } from "./data-dir";
 
 export type { SwitchEvent };
@@ -12,7 +12,12 @@ export type { SwitchEvent };
 export const SWITCH_LOG_LENGTH = 100;
 
 const name = accountNameSchema;
-const overrideSchema = z.object({ account: name, from: name, until: z.number(), at: z.number() });
+const overrideSchema = z.object({ account: name, from: name, until: z.number(), at: z.number(), model: modelIdSchema.optional() });
+
+/** Checks kept per account and model made with an agent's model. */
+export const MODEL_HISTORY_LENGTH = 12;
+/** A model's checks are dropped once its newest is this old: no agent has used it for a while. */
+const MODEL_CHECKS_KEPT_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * The record kept on disk: the checks of each account, the agents moved to another account and
@@ -46,6 +51,17 @@ const waitingSchema = z.record(
 );
 
 /**
+ * The checks made with agents' models, in a file of their own (`claude-model-checks.json`), so an
+ * earlier plugin version still reads `claude-accounts.json` after going back.
+ */
+const modelChecksSchema = z
+  .object({
+    version: z.literal(1),
+    readings: z.record(name, z.record(modelIdSchema, z.array(readingSchema).max(MODEL_HISTORY_LENGTH))),
+  })
+  .strict();
+
+/**
  * `claude-accounts.json` in the plugin's data folder. A record that cannot be read is set aside
  * (the log says why): it holds no decision about access, only checks that the next round makes
  * again, and switches the page shows. Writes run one after another.
@@ -53,8 +69,10 @@ const waitingSchema = z.record(
 export class ClaudeStore {
   readonly path: string;
   readonly waitingPath: string;
+  readonly modelChecksPath: string;
   private record: Record_ = { version: 1, readings: {}, overrides: {}, switches: [] };
   private waitingAgents: Record<string, Waiting> = {};
+  private modelReadings: Record<string, Record<string, Reading[]>> = {};
   private chain: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -63,11 +81,13 @@ export class ClaudeStore {
   ) {
     this.path = join(dir, "claude-accounts.json");
     this.waitingPath = join(dir, "claude-waiting.json");
+    this.modelChecksPath = join(dir, "claude-model-checks.json");
   }
 
   async load(): Promise<void> {
     this.record = (await this.read(this.path, recordSchema, "earlier Claude account checks")) ?? this.record;
     this.waitingAgents = (await this.read(this.waitingPath, waitingSchema, "agents waiting for a Claude account")) ?? {};
+    this.modelReadings = (await this.read(this.modelChecksPath, modelChecksSchema, "earlier checks with agents' models"))?.readings ?? {};
   }
 
   private async read<T>(path: string, schema: z.ZodType<T>, what: string): Promise<T | null> {
@@ -93,12 +113,44 @@ export class ClaudeStore {
     return this.save();
   }
 
+  /** The checks made with agents' models, per account and model. */
+  modelChecks(): ModelChecks {
+    return this.modelReadings;
+  }
+
+  /**
+   * Keeps a check made with `model`; drops the checks of models whose newest check is a week old,
+   * as no agent has used them since.
+   */
+  addModelReading(account: string, model: string, reading: Reading): Promise<void> {
+    const next: Record<string, Record<string, Reading[]>> = {};
+    for (const [name, models] of Object.entries({ ...this.modelReadings, [account]: this.modelReadings[account] ?? {} })) {
+      const kept: Record<string, Reading[]> = {};
+      for (const [m, list] of Object.entries(models)) {
+        if (reading.at - (list.at(-1)?.at ?? 0) < MODEL_CHECKS_KEPT_MS) kept[m] = list;
+      }
+      if (name === account) kept[model] = [...(models[model] ?? []), reading].slice(-MODEL_HISTORY_LENGTH);
+      if (Object.keys(kept).length > 0) next[name] = kept;
+    }
+    this.modelReadings = next;
+    return this.saveModelChecks();
+  }
+
   /** Drops the checks of accounts no longer listed. */
-  keepAccounts(names: readonly string[]): Promise<void> {
-    const kept = Object.fromEntries(Object.entries(this.record.readings).filter(([n]) => names.includes(n)));
-    if (Object.keys(kept).length === Object.keys(this.record.readings).length) return Promise.resolve();
-    this.record = { ...this.record, readings: kept };
-    return this.save();
+  async keepAccounts(names: readonly string[]): Promise<void> {
+    const listed = <T>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([n]) => names.includes(n)));
+    const models = listed(this.modelReadings);
+    const readings = listed(this.record.readings);
+    const writes: Promise<void>[] = [];
+    if (Object.keys(models).length !== Object.keys(this.modelReadings).length) {
+      this.modelReadings = models;
+      writes.push(this.saveModelChecks());
+    }
+    if (Object.keys(readings).length !== Object.keys(this.record.readings).length) {
+      this.record = { ...this.record, readings };
+      writes.push(this.save());
+    }
+    await Promise.all(writes);
   }
 
   override(agentId: string): Override | null {
@@ -151,6 +203,10 @@ export class ClaudeStore {
 
   private save(): Promise<void> {
     return this.write(this.path, () => this.record);
+  }
+
+  private saveModelChecks(): Promise<void> {
+    return this.write(this.modelChecksPath, () => ({ version: 1, readings: this.modelReadings }));
   }
 
   /** Writes `content()` as it is when the write's turn comes; writes run one after another. */

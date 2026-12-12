@@ -14,10 +14,14 @@ import {
   limitedUntil,
   limitEnded,
   MINUTE,
+  modelOfAgent,
+  PROBE_MODEL,
   recommend,
   runsOutAt,
   SWITCH_COOLDOWN_MS,
+  stateFor,
   tokenExpiry,
+  type ModelChecks,
   type Reading,
 } from "../shared/claude-model";
 import {
@@ -437,4 +441,100 @@ test("C9: no clock time is made on the daemon: server/ and shared/ never format 
   for (const file of files) {
     assert.doesNotMatch(readFileSync(file, "utf8"), /toLocaleTimeString|getHours|getMinutes|hour12|hourCycle/, file);
   }
+});
+
+const FABLE = "claude-fable-5-2";
+
+/** Headers of an answer refused for a model's own weekly window, with the general windows below their limits. */
+function modelRefused(at = NOW): Record<string, string> {
+  return rateHeaders(0.15, 0.54, {
+    "anthropic-ratelimit-unified-status": "rejected",
+    "anthropic-ratelimit-unified-representative-claim": "seven_day_overage_included",
+    "anthropic-ratelimit-unified-overage-status": "rejected",
+    "anthropic-ratelimit-unified-overage-disabled-reason": "org_level_disabled",
+    "anthropic-ratelimit-unified-7d_oi-status": "rejected",
+    "anthropic-ratelimit-unified-7d_oi-utilization": "1.0",
+    "anthropic-ratelimit-unified-7d_oi-reset": sec(at + 4 * DAY),
+  });
+}
+
+test("C10: every unified window of an answer is read, with whether it refused; only windows have numbers", () => {
+  const reading = classify({ status: 429, headers: modelRefused() }, NOW);
+  assert.equal(reading.kind, "ok");
+  if (reading.kind !== "ok") return;
+  assert.deepEqual(reading.fiveHour, { used: 0.15, resetsAt: NOW + 2 * HOUR });
+  assert.deepEqual(reading.others, [{ key: "7d_oi", used: 1, resetsAt: NOW + 4 * DAY, rejected: true }]);
+  assert.equal(reading.rejected, true);
+  // The refusal ends with the window that refused, not with the 5-hour reset.
+  assert.equal(limitedUntil(reading, NOW), NOW + 4 * DAY);
+  // A window that is full but did not refuse this request belongs to another model: it limits nothing here.
+  const other = classify({ status: 200, headers: rateHeaders(0.15, 0.54, {
+    "anthropic-ratelimit-unified-7d_oi-utilization": "1.0",
+    "anthropic-ratelimit-unified-7d_oi-reset": sec(NOW + 4 * DAY),
+  }) }, NOW);
+  assert.equal(limitedUntil(other, NOW), null);
+  assert.deepEqual(other.kind === "ok" && other.others, [{ key: "7d_oi", used: 1, resetsAt: NOW + 4 * DAY }]);
+});
+
+test("C10: an account full for one model is full for that model only", () => {
+  const histories = { a: [ok(NOW, 0.15, 0.54)], b: [ok(NOW, 0.3, 0.3)] };
+  const fableRefused = classify({ status: 429, headers: modelRefused() }, NOW);
+  const models: ModelChecks = { a: { [FABLE]: [fableRefused] } };
+  assert.equal(stateFor(histories, "a", NOW).kind, "ok", "without a model: the general check");
+  assert.equal(stateFor(histories, "a", NOW, { model: FABLE, checks: models }).kind, "limited");
+  assert.equal(stateFor(histories, "a", NOW, { model: "claude-opus-5-5", checks: models }).kind, "ok");
+  const accounts = [account("a"), account("b")];
+  const fable = { model: FABLE, checks: models };
+  // a has more room by the general check, but not for the agent's model.
+  const histories2 = { a: [ok(NOW, 0.1, 0.1)], b: [ok(NOW, 0.5, 0.6)] };
+  const general = recommend(accounts, histories2, NOW);
+  assert.equal(general.kind === "pick" && general.name, "a");
+  const pick = recommend(accounts, histories2, NOW, [], fable);
+  assert.equal(pick.kind === "pick" && pick.name, "b");
+  // Opening on a with that model: moved to b; with another model: stays.
+  const base = { chosen: "a", override: null, autoSwitch: true, accounts, histories: histories2, now: NOW };
+  assert.equal(accountAtOpen({ ...base, model: FABLE, modelChecks: models }).account, "b");
+  assert.equal(accountAtOpen({ ...base, model: "claude-opus-5-5", modelChecks: models }).account, "a");
+  // A turn failed on a: for that model it is full, and the agent moves to b.
+  const decision = decideSwitch({ from: "a", autoSwitch: true, accounts, histories: histories2, lastSwitchAt: null, now: NOW, model: FABLE, modelChecks: models });
+  assert.equal(decision.kind, "switch");
+  assert.equal(decision.kind === "switch" && decision.to, "b");
+});
+
+test("C10: the model an agent is checked with: its model as Paseo reports it, only a Claude model id", () => {
+  assert.equal(modelOfAgent({ model: FABLE }), FABLE);
+  assert.equal(modelOfAgent({ model: "claude-opus-5-5", runtimeInfo: { model: `${FABLE}[1m]` } }), FABLE, "the model it runs with wins");
+  assert.equal(modelOfAgent({ model: "opus" }), null, "an alias names no model to check with");
+  assert.equal(modelOfAgent({ model: null }), null);
+  assert.equal(modelOfAgent({ model: PROBE_MODEL }), null, "the general check is made with that model already");
+  assert.equal(modelOfAgent({ model: "claude-x\"; rm" }), null);
+});
+
+test("C11: a move ends once the account it left has room again by a check, not only at the reset it named", () => {
+  const accounts = [account("a"), account("b")];
+  const override = { account: "b", from: "a", until: NOW + 2 * HOUR, at: NOW - HOUR };
+  const base = { chosen: "a", override, autoSwitch: true, accounts, now: NOW };
+  // a is still full: the agent stays on b.
+  assert.deepEqual(accountAtOpen({ ...base, histories: { a: [ok(NOW - MINUTE, 1)], b: [ok(NOW, 0.2)] } }), {
+    account: "b",
+    newOverride: null,
+  });
+  // a was reset early and a check found room: back to a, and the move is over.
+  const freed = { a: [ok(NOW - HOUR, 1), { ...ok(NOW - MINUTE, 0.02), fiveHour: { used: 0.02, resetsAt: NOW + 5 * HOUR } }], b: [ok(NOW, 0.2)] };
+  assert.deepEqual(accountAtOpen({ ...base, histories: freed }), { account: "a", newOverride: null, endOverride: true });
+  // A move for a model's limit ends when a check with that model finds room.
+  const fableOverride = { ...override, model: FABLE };
+  const fableFull: ModelChecks = { a: { [FABLE]: [classify({ status: 429, headers: modelRefused() }, NOW - MINUTE)] } };
+  const general = { a: [ok(NOW - MINUTE, 0.15, 0.54)], b: [ok(NOW, 0.2)] };
+  assert.equal(
+    accountAtOpen({ ...base, override: fableOverride, histories: general, model: FABLE, modelChecks: fableFull }).account,
+    "b",
+  );
+  assert.equal(
+    accountAtOpen({ ...base, override: fableOverride, histories: general, model: null, modelChecks: fableFull }).account,
+    "b",
+    "the model of the move counts when the agent's is not known now",
+  );
+  const fableFree: ModelChecks = { a: { [FABLE]: [ok(NOW - MINUTE, 0.15, 0.54)] } };
+  assert.equal(accountAtOpen({ ...base, override: fableOverride, histories: general, model: FABLE, modelChecks: fableFree }).account, "a");
 });

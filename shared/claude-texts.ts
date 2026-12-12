@@ -95,6 +95,18 @@ export function tokenText(expiresAt: number, daysLeft: number, now: number): str
 /** The message an agent gets after it was moved to another account, so it goes on where it stopped. */
 export const CONTINUE_PROMPT = "Continue.";
 
+/**
+ * A window's name from its key in the headers: `5h` the 5-hour limit, `7d` the weekly one, and a
+ * further window by its length with what it counts for, such as "Weekly limit (oi)" for `7d_oi`.
+ */
+export function windowLabel(key: string): { label: string; short: string } {
+  const [, size, unit, scope] = /^([0-9]+)([hd])(?:_(.+))?$/.exec(key) ?? [];
+  const weekly = unit === "d" && size === "7";
+  const label = weekly ? "Weekly limit" : `${size}-${unit === "h" ? "hour" : "day"} limit`;
+  const short = weekly ? "wk" : `${size}${unit}`;
+  return scope ? { label: `${label} (${scope})`, short: `${short} ${scope}` } : { label, short };
+}
+
 /** What an agent left waiting at the limit does, for the notification and the tab alike. */
 export const GOES_ON_BY_ITSELF = "goes on by itself once an account has room.";
 

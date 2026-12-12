@@ -1,13 +1,25 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { CHECK_ERRORS } from "./claude-model";
+import { CHECK_ERRORS, MODEL_ID, WINDOW_KEY } from "./claude-model";
 import { accountNameSchema } from "./claude-settings";
 
-const window = z.object({ used: z.number(), resetsAt: z.number() }).nullable();
+const windowFields = { used: z.number(), resetsAt: z.number(), rejected: z.literal(true).optional() };
+const window = z.object(windowFields).nullable();
+const otherWindow = z.object({ key: z.string().regex(WINDOW_KEY), ...windowFields });
+
+/** A model an account is checked with. */
+export const modelIdSchema = z.string().regex(MODEL_ID);
 
 /** A usage check as the record on disk and the status keep it: numbers and an error kind, no text. */
 export const readingSchema = z.discriminatedUnion("kind", [
-  z.object({ at: z.number(), kind: z.literal("ok"), fiveHour: window, week: window, rejected: z.boolean() }),
+  z.object({
+    at: z.number(),
+    kind: z.literal("ok"),
+    fiveHour: window,
+    week: window,
+    rejected: z.boolean(),
+    others: z.array(otherWindow).max(8).optional(),
+  }),
   z.object({
     at: z.number(),
     kind: z.literal("error"),
@@ -34,6 +46,8 @@ export type SwitchEvent = z.output<typeof switchEventSchema>;
 export const claudeStatusSchema = z.object({
   /** The checks of each listed account, oldest first. */
   histories: z.record(z.string(), z.array(readingSchema)),
+  /** The checks made with the models agents use, per account and model, oldest first. */
+  models: z.record(z.string(), z.record(z.string(), z.array(readingSchema))),
   /** Agents opened since the plugin started that got an account: the one they run with, and the one they would get now. */
   agents: z.array(
     z.object({ id: z.string(), account: z.string(), expected: z.string().nullable(), projectName: z.string().nullable() }),
