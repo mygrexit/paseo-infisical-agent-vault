@@ -9,6 +9,7 @@ import {
   decideSwitch,
   HOUR,
   limitedUntil,
+  limitEnded,
   MINUTE,
   recommend,
   runsOutAt,
@@ -170,6 +171,23 @@ test("the limit: a full window until its reset, a refusal until the earliest res
     NOW + 5 * MINUTE,
   );
   assert.equal(limitedUntil({ at: NOW, kind: "error", error: "timeout", status: null, retryAt: null }, NOW), null);
+});
+
+test("C8: a refusal ends with the reset that was ahead at the check, not with a later one", () => {
+  // Refused with the 5-hour window full: after its reset the week's reset does not keep it limited.
+  assert.equal(limitedUntil(ok(NOW, 1, 0.5, true), NOW + 3 * HOUR), null);
+  assert.equal(limitedUntil(ok(NOW, 0.4, 0.5, true), NOW + 3 * HOUR), null, "refused without a full window: the earliest reset ahead at the check");
+  assert.equal(limitedUntil(ok(NOW, 0.4, 1, true), NOW + 3 * HOUR), NOW + 3 * DAY, "a full week stays full until its reset");
+});
+
+test("C8: a limit that ended since the last check is no longer known: the account counts as unchecked until checked again", () => {
+  assert.equal(limitEnded([ok(NOW, 1)], NOW + HOUR), false, "still limited");
+  assert.equal(limitEnded([ok(NOW, 1)], NOW + 2 * HOUR + MINUTE), true, "the reset passed");
+  assert.equal(limitEnded([ok(NOW, 0.5)], NOW + 3 * HOUR), false, "was not limited");
+  assert.equal(limitEnded([], NOW), false);
+  assert.equal(accountState([ok(NOW, 1)], NOW + 2 * HOUR + MINUTE).kind, "unknown");
+  // A check made after the reset it names is no stale one: checking again would only repeat it.
+  assert.equal(limitEnded([ok(NOW + 3 * HOUR, 1)], NOW + 3 * HOUR), false);
 });
 
 test("the pace: a window that rises runs out before its reset; a flat one lasts", () => {
@@ -380,6 +398,18 @@ test("opening: the agent's switched account while the one it left is full; with 
     "after the reset the usual account again",
   );
   assert.deepEqual(accountAtOpen({ ...base, chosen: null, autoSwitch: true }), { account: null, newOverride: null });
+});
+
+test("opening: a switched account that is full itself is passed over too, with switching on", () => {
+  const accounts = [account("a"), account("b"), account("c")];
+  const histories = { a: [ok(NOW, 1)], b: [ok(NOW, 1, 0.9)], c: [ok(NOW, 0.1)] };
+  const override = { account: "b", from: "a", until: NOW + 2 * HOUR, at: NOW - HOUR };
+  const base = { chosen: "a", override, accounts, histories, now: NOW };
+  assert.deepEqual(accountAtOpen({ ...base, autoSwitch: true }), {
+    account: "c",
+    newOverride: { account: "c", from: "b", until: NOW + 2 * HOUR, at: NOW },
+  });
+  assert.deepEqual(accountAtOpen({ ...base, autoSwitch: false }), { account: "b", newOverride: null }, "off: no choice made");
 });
 
 test("a stale check says nothing, except a limit that has not ended", () => {
