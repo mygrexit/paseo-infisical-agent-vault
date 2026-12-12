@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { accountViews, claudeTiles, recommendationView, switchLine, waitingLine } from "../client/claude-view";
-import { HOUR, MINUTE, type Reading } from "../shared/claude-model";
+import { DAY, HOUR, MINUTE, type Reading } from "../shared/claude-model";
 import type { ClaudeStatus } from "../shared/claude-rpc";
 import { claudeSettingsSchema, type ClaudeSettings } from "../shared/claude-settings";
 import { NO_GATEWAY, NOT_CHECKED } from "../shared/claude-texts";
@@ -28,7 +28,7 @@ const ok = (fiveHour: number, week: number, at = NOW - MINUTE): Reading => ({
 });
 
 function status(histories: ClaudeStatus["histories"], patch: Partial<ClaudeStatus> = {}): ClaudeStatus {
-  return { histories, agents: [], switches: [], waiting: [], checking: false, now: NOW, ...patch };
+  return { histories, models: {}, agents: [], switches: [], waiting: [], checking: false, now: NOW, ...patch };
 }
 
 test("an account with room: its two limits as meters, the display name with the name under it, Active", () => {
@@ -164,3 +164,21 @@ test("waiting agents: each one's line, and the overview says how many wait", () 
   assert.match(switching.line, /^1 agent waits for an account with room\./);
 });
 
+
+test("C10: further windows show as meters, and a model at its own limit as a line of its own", () => {
+  const reading = ok(0.15, 0.54);
+  const withOther = reading.kind === "ok" ? { ...reading, others: [{ key: "7d_oi", used: 0.8, resetsAt: NOW + 4 * DAY }] } : reading;
+  const refused = {
+    ...ok(0.15, 0.54),
+    rejected: true,
+    others: [{ key: "7d_oi", used: 1, resetsAt: NOW + 4 * DAY, rejected: true as const }],
+  };
+  const [work] = accountViews(
+    settings(),
+    status({ work: [withOther] }, { models: { work: { "claude-fable-5-2": [refused], "claude-opus-5-5": [ok(0.15, 0.54)] } } }),
+    NOW,
+  );
+  assert.deepEqual(work!.meters.map((m) => [m.label, m.percent]), [["5-hour limit", 15], ["Weekly limit", 54], ["Weekly limit (oi)", 80]]);
+  assert.equal(work!.models.length, 1, "only a model at its limit");
+  assert.match(work!.models[0]!, /^claude-fable-5-2: at its limit here, free again at .+\. Agents with other models still have room\.$/);
+});

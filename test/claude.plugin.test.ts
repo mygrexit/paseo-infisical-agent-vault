@@ -35,12 +35,16 @@ interface Seen {
   body: string;
 }
 
-/** The stand-in gateway: `answers[account]` decides each account's answer; every request is kept. */
+/**
+ * The stand-in gateway: `answers[account]` decides each account's answer, `modelAnswers["account
+ * model"]` its answer to a request for that model; every request is kept.
+ */
 class Gateway {
   server!: Server;
   url = "";
   seen: Seen[] = [];
   answers: Record<string, Answer> = {};
+  modelAnswers: Record<string, Answer> = {};
   /** Holds every answer this long, to let something happen while a check runs. */
   delayMs = 0;
 
@@ -51,7 +55,13 @@ class Gateway {
       req.on("end", () => {
         this.seen.push({ method: req.method ?? "", path: req.url ?? "", headers: req.headers, body });
         const account = /^\/account\/([^/]+)\/v1\/messages$/.exec(req.url ?? "")?.[1];
-        const answer = (account && this.answers[account]) || { status: 404, body: "claude-gateway: unknown Claude account" };
+        let model = "";
+        try {
+          model = String(JSON.parse(body).model ?? "");
+        } catch {
+          // Not JSON: answered as any other request.
+        }
+        const answer = (account && (this.modelAnswers[`${account} ${model}`] ?? this.answers[account])) || { status: 404, body: "claude-gateway: unknown Claude account" };
         setTimeout(() => {
           res.writeHead(answer.status, answer.headers ?? {});
           res.end(answer.body ?? "");
@@ -101,6 +111,7 @@ beforeEach(() => {
   forgetRefusedLogins();
   gateway.seen = [];
   gateway.delayMs = 0;
+  gateway.modelAnswers = {};
   gateway.answers = { a: usage(0.42, 0.61), b: usage(0.2, 0.3) };
   mock.services = [{ name: "test-a", hostPattern: "httpbin.org", bundles: ["bundle-a"] }];
   mock.sessions = [];
@@ -121,6 +132,8 @@ interface StartOptions {
   now?: () => number;
   /** Collects the one-off timers the plugin sets instead of running them. */
   timers?: Array<{ ms: number; run: () => void }>;
+  /** Collects the timed rounds of checks instead of running them every 10 minutes. */
+  rounds?: Array<() => void>;
 }
 
 function start(claude: Partial<ClaudeSettings> = {}, options: StartOptions = {}) {
@@ -147,7 +160,10 @@ function start(claude: Partial<ClaudeSettings> = {}, options: StartOptions = {})
     log: (m) => logs.push(m),
     pruneIntervalMs: 60_000,
     dataDir: options.dataDir ?? join(h.dir, "data"),
-    every: () => () => undefined,
+    every: (_ms, round) => {
+      options.rounds?.push(round);
+      return () => undefined;
+    },
     ...(options.now ? { now: options.now } : {}),
     later: (ms, run) => {
       options.timers?.push({ ms, run });
@@ -600,3 +616,123 @@ test("C9: no clock time is written on the daemon: usage cards and notifications 
   await stop();
 });
 
+
+const FABLE = "claude-fable-5-2";
+
+/** Claude's refusal for one model's own weekly window, with the general windows below their limits. */
+function modelRefused(): Answer {
+  const answer = usage(0.15, 0.54, 429);
+  answer.headers = {
+    ...answer.headers,
+    "anthropic-ratelimit-unified-representative-claim": "seven_day_overage_included",
+    "anthropic-ratelimit-unified-7d_oi-status": "rejected",
+    "anthropic-ratelimit-unified-7d_oi-utilization": "1.0",
+    "anthropic-ratelimit-unified-7d_oi-reset": String(Math.round((Date.now() + 96 * HOUR) / 1000)),
+  };
+  return answer;
+}
+
+const modelsAsked = () => gateway.seen.map((s) => `${/account\/([^/]+)/.exec(s.path)?.[1]} ${JSON.parse(s.body).model}`);
+
+test("C10: an agent opens on an account with room for its model, though the general check finds room on its own", async () => {
+  const { h, stop } = start({ autoSwitch: true });
+  gateway.answers.a = usage(0.15, 0.54);
+  gateway.modelAnswers[`a ${FABLE}`] = modelRefused();
+  h.agentModels.set("agent-1", FABLE);
+  h.agentModels.set("agent-2", "claude-opus-5-5");
+  await h.rpc("agent-vault.claude.check", {});
+  const fable = await h.runHook("agent.open.before", { request: claudeOpen() });
+  assert.equal(fable.env.CLAUDE_GATEWAY_ACCOUNT, "b");
+  assert.ok(modelsAsked().includes(`a ${FABLE}`), "checked with the agent's model");
+  const opus = await h.runHook("agent.open.before", { request: claudeOpen({ agentId: "agent-2" }) });
+  assert.equal(opus.env.CLAUDE_GATEWAY_ACCOUNT, "a", "another model is not limited there");
+  await stop();
+});
+
+test("C10: a turn that fails at a model's own limit moves the agent, though the general check finds room", async () => {
+  const { h, stop } = start({ autoSwitch: true });
+  h.agentModels.set("agent-1", FABLE);
+  await h.rpc("agent-vault.claude.check", {});
+  const opened = await h.runHook("agent.open.before", { request: claudeOpen() });
+  assert.equal(opened.env.CLAUDE_GATEWAY_ACCOUNT, "a");
+  gateway.modelAnswers[`a ${FABLE}`] = modelRefused();
+  await h.runHook("agent.turn.after", failedTurn());
+  assert.deepEqual(h.reloaded, ["agent-1"]);
+  const status = await h.rpc("agent-vault.claude.status", {});
+  assert.deepEqual(status.switches.map((s: any) => [s.from, s.to]), [["a", "b"]]);
+  assert.ok(status.models.a[FABLE].at(-1).rejected, "the model's check is kept and shown");
+  await stop();
+});
+
+test("C10: checks with a model only for models agents use now; the general check stays the small one", async () => {
+  const { h, stop } = start({ autoSwitch: true });
+  h.agentModels.set("agent-1", FABLE);
+  await h.runHook("agent.open.before", { request: claudeOpen() });
+  gateway.seen = [];
+  await h.rpc("agent-vault.claude.check", {});
+  assert.deepEqual(new Set(modelsAsked()), new Set(["a claude-haiku-5-5", "b claude-haiku-5-5", `a ${FABLE}`, `b ${FABLE}`]));
+  await h.runHook("agent.archive.after", { agent: hookAgent() });
+  gateway.seen = [];
+  await h.rpc("agent-vault.claude.check", {});
+  assert.deepEqual(new Set(modelsAsked()), new Set(["a claude-haiku-5-5", "b claude-haiku-5-5"]), "no agent uses it any more");
+  await stop();
+});
+
+test("C11: a full account is checked in every round, and a move ends once the account left has room again", async () => {
+  let clock = Date.now();
+  const rounds: Array<() => void> = [];
+  const { h, stop } = start({ autoSwitch: true, probe: true }, { now: () => clock, rounds });
+  await settle(100);
+  await h.runHook("agent.open.before", { request: claudeOpen() });
+  gateway.answers.a = usage(1, 0.7, 429);
+  await h.runHook("agent.turn.after", failedTurn());
+  assert.deepEqual(h.reloaded, ["agent-1"]);
+  // Reset early, long before the reset the refusal named.
+  gateway.answers.a = usage(0.02, 0.7);
+  gateway.seen = [];
+  clock += 11 * MINUTE;
+  rounds[0]!();
+  await settle(150);
+  assert.ok(modelsAsked().includes("a claude-haiku-5-5"), "the full account is checked in the round");
+  const reopened = await h.runHook("agent.open.before", { request: claudeOpen({ reason: "refresh" }) });
+  assert.equal(reopened.env.CLAUDE_GATEWAY_ACCOUNT, "a", "back on its usual account");
+  const status = await h.rpc("agent-vault.claude.status", {});
+  assert.deepEqual(status.agents.map((a: any) => [a.id, a.account, a.expected]), [["agent-1", "a", "a"]]);
+  await stop();
+});
+
+test("C10: the usage card shows further windows, and a model at its own limit", async () => {
+  const { h, stop } = start({ autoSwitch: true });
+  h.agentModels.set("agent-1", FABLE);
+  gateway.answers.a = { ...usage(0.15, 0.54) };
+  gateway.answers.a.headers = {
+    ...gateway.answers.a.headers,
+    "anthropic-ratelimit-unified-7d_oi-utilization": "0.8",
+    "anthropic-ratelimit-unified-7d_oi-reset": String(Math.round((Date.now() + 96 * HOUR) / 1000)),
+  };
+  gateway.modelAnswers[`a ${FABLE}`] = modelRefused();
+  await h.runHook("agent.open.before", { request: claudeOpen() });
+  await h.rpc("agent-vault.claude.check", {});
+  const report = await h.usageSource().fetch({ account: "a" });
+  assert.deepEqual(
+    report.windows.map((w: any) => [w.id, w.label, w.usedPct, w.durationSeconds]),
+    [
+      ["five_hour", "5-hour", 15, 18000],
+      ["weekly", "Weekly", 54, 604800],
+      ["window_7d_oi", "Weekly limit (oi)", 80, 604800],
+    ],
+  );
+  assert.ok(report.details.some((d: any) => d.label === FABLE && d.value === "Limit reached" && d.tone === "danger"));
+  await stop();
+});
+
+test("C10: a Paseo that cannot say an agent's model still gives the agent its account", async () => {
+  const { h, stop } = start({ autoSwitch: true });
+  const agents = (h.paseo as any).agents;
+  const ref = agents.ref;
+  agents.ref = (id: string) => ({ ...ref(id), refresh: undefined });
+  await h.rpc("agent-vault.claude.check", {});
+  const opened = await h.runHook("agent.open.before", { request: claudeOpen() });
+  assert.equal(opened.env.CLAUDE_GATEWAY_ACCOUNT, "a");
+  await stop();
+});

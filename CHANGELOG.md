@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.1
+
+- A model with a limit of its own (such as a weekly window for one model) is seen: every window of a check's
+  answer is read and shown, accounts are checked also with the models agents use now, and an agent opens on,
+  moves to and waits for an account with room for its model
+- A move to another account ends once the account left has room again by a check, so an account reset early is
+  taken back within one round instead of at the reset its limit named
+
 ## 1.3.0
 
 - An agent left waiting because every Claude account was at its limit goes on by itself once an account has

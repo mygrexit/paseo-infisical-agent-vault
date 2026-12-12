@@ -50,13 +50,25 @@ The plugin assumes this of the gateway; nothing of it is configured in the plugi
 One `POST` to the account's address with `max_tokens: 1`, the model `claude-haiku-5-5`, the system prompt
 Claude Code sends and the question `hi`, and the headers `anthropic-version: 2023-06-01` and
 `anthropic-beta: oauth-2025-04-20`. It gives up after 10 seconds. The plugin reads the status and the values of
-these headers only: `anthropic-ratelimit-unified-5h-utilization` and `-reset`, the same for `7d`,
+these headers only: `anthropic-ratelimit-unified-<window>-utilization`, `-reset` and `-status` for each window
+the answer names (`5h`, `7d`, and further ones such as `7d_oi`, a model's own weekly window),
 `anthropic-ratelimit-unified-status`, `retry-after` and `x-agent-vault-error`. Whether any `request-id`,
 `anthropic-*` or `x-agent-vault-*` header is there tells who answered: Claude, the proxy or the gateway itself.
 The answer's text is never read; the plugin drops it unread.
 
+**Checks with an agent's model.** Some models have a limit of their own: an account can refuse one model while
+its 5-hour and weekly limits have room and other models still get answers. The answer does not say which models
+a further window counts for, so only a request for that model shows it. For each model an agent uses now, the
+plugin therefore checks the accounts once more, the same way but with that model. It learns the model from
+Paseo's view of the agent (the model it runs with, else the one it was set to) when the agent opens and when a
+turn fails, and only for a Claude model id: an alias such as `opus`, or no model set, gets the general check
+alone. An account at a model's own limit counts as full for that model only. Further windows show as meters on
+the tab and in Paseo's usage list, and a model at its own limit as a line on the account's card.
+
 The checks run one account after the other, every 10 minutes while *Check the usage every 10 minutes* is on and
-a gateway address is set, and once at start. *Check* on an account's card or under *Advanced* checks at once.
+a gateway address is set, and once at start; each round checks every account, also one at its limit, as it may
+have been reset early (a refusal uses up nothing), and with each model agents use now. *Check* on an account's
+card or under *Advanced* checks at once.
 
 An account at its limit is also checked once 30 seconds after the reset its last check named, so it is known to
 have room again right then and not only at the next round (while the timed checks are on, or while an agent waits
@@ -83,12 +95,17 @@ Off by default; *Automatic switching* on the tab switches it on for all accounts
 automatically* off is never chosen, neither recommended nor switched to.
 
 - **No switching per request.** The plugin only chooses the account when an agent opens.
-- **A new agent** whose account is at its limit gets the account that lasts longest instead.
-- **An agent that stops at the limit:** when a turn fails, the plugin checks the agent's account at once. Only if
-  that account is at its limit does it move the agent: it sets the new account, opens the agent again and sends
-  it `Continue.`. The conversation stays.
+- **A new agent** whose account is at its limit (for its model, see [the check](#the-check)) gets the account
+  that lasts longest instead, among those with room for its model; the accounts it may get are checked with its
+  model first, 5 seconds at most.
+- **An agent that stops at the limit:** when a turn fails, the plugin checks the agent's account at once, and
+  with the agent's model. Only if that account is at its limit for that model does it move the agent, to an
+  account with room for that model: it sets the new account, opens the agent again and sends it `Continue.`.
+  The conversation stays.
 - **Once per limit event:** an agent is moved at most once in 30 minutes. It keeps the new account until the one
-  it left is free again; after that it gets its usual account at its next open.
+  it left has room again by a check (for the model whose limit it was), at the latest until the reset that limit
+  named; after that it gets its usual account at its next open. An account reset early is so taken back within
+  one round.
 - **All accounts full:** nothing moves. A notification says which account is free first, and how long until
   then. The agent **waits**: as soon as a check shows that the account it would get at its next open has room
   (mostly the check just after a reset), the plugin opens it again and sends `Continue.`, and a notification
@@ -111,9 +128,10 @@ automatically* off is never chosen, neither recommended nor switched to.
 
 `claude-accounts.json` in the plugin's folder (see [Reference](reference.md#files-the-plugin-keeps)): per account
 the last 48 checks (time, shares, resets, or the kind of error and the status), the agents moved automatically
-until their account is free, and the switch log; `claude-waiting.json` the agents waiting for an account with
-room (agent ID, project, the account they stopped on, since when). Never a question, an answer, a request ID or
-a token. The settings document `claude-accounts` holds the list, the gateway address and the choices; it is
+until their account is free, and the switch log; `claude-model-checks.json` the last 12 checks per account and
+model made with agents' models (dropped a week after a model's last check); `claude-waiting.json` the agents
+waiting for an account with room (agent ID, project, the account they stopped on, since when). Never a question,
+an answer, a request ID or a token. The settings document `claude-accounts` holds the list, the gateway address and the choices; it is
 plain JSON sent to every client.
 
 ## What is not reliable
@@ -140,6 +158,9 @@ and their checks; it does not read `claude-waiting.json`, so agents waiting then
 them. 1.2.0 leaves that file as it is: going up again later, the agents still in it go on once an account has
 room, also those written to or archived meanwhile (an archived one gets the notification that it could not go
 on). Delete the file before going up again if they should not.
+
+Going back from 1.3.1 to 1.3.0 keeps the accounts and their checks; 1.3.0 reads the 5-hour and weekly windows
+of them and leaves `claude-model-checks.json` unread, so it judges accounts by the general check alone again.
 
 Since 1.3.0 account names hold no hyphen, as the gateway takes none. A list saved with such a name no longer
 passes the settings check, and the plugin sets no account until it is fixed: restoring the defaults on the tab

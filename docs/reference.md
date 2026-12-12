@@ -102,6 +102,8 @@ Paseo does not remove it when you uninstall the plugin.
   [Claude accounts](claude-accounts.md#what-is-kept)).
 - `claude-waiting.json`: the agents waiting for a Claude account with room (agent ID, project, account, since
   when); no text.
+- `claude-model-checks.json`: the usage checks made with the models agents use, per Claude account and model
+  (shares, reset times, error kinds); no text and no token.
 
 **Who can read the credentials.** The files belong to the daemon user. Every process of that user can read them,
 and that includes every agent Paseo starts as that user. So storing the credentials here only protects them from

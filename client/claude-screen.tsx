@@ -219,6 +219,9 @@ function AccountCard({ view, account, values, save, theme, checking, checkNow }:
       {view.meters.map((m) => (
         <Meter key={m.label} label={m.label} percent={m.percent} line={m.line} tone={m.tone} theme={theme} />
       ))}
+      {view.models.map((line) => (
+        <Notice key={line} text={line} tone="warning" theme={theme} />
+      ))}
       {view.notice ? <Notice text={view.notice.text} tone={view.notice.tone} theme={theme} /> : null}
       {view.token.tone === "ok" ? (
         <SettingsRow label={view.token.text} hint={view.line} />

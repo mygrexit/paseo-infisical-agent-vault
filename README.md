@@ -41,10 +41,10 @@ proxy and access bundles that hold the services you want to hand out.
 
 If your agents reach Claude through a gateway that holds several Claude accounts, the plugin can also choose
 the account each agent uses. On the *Claude accounts* tab you list the accounts, choose the active one (or one
-per project) and see how much of each account's 5-hour and weekly limit is used, checked every 10 minutes and
-also shown in Paseo's usage list. A failed check says what went wrong and what to do. The tab recommends the
+per project) and see how much of each account's 5-hour and weekly limit is used (and a model's own limit, for
+the models your agents use), checked every 10 minutes and also shown in Paseo's usage list. A failed check says what went wrong and what to do. The tab recommends the
 account that lasts longest; *Automatic switching* (off by default) moves an agent that stopped at its limit to
-that account and lets it go on, and when every account is full, lets it go on once one has room again. The plugin holds no token and keeps only shares, reset times and account names.
+an account with room for its model and lets it go on, and when every account is full, lets it go on once one has room again. The plugin holds no token and keeps only shares, reset times and account names.
 
 [Claude accounts](https://github.com/mygrexit/paseo-infisical-agent-vault/blob/main/docs/claude-accounts.md) has
 what the gateway must provide, every error and its next step, and what is not reliable.

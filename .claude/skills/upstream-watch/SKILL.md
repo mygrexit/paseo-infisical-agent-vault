@@ -43,12 +43,14 @@ Kept here; a run does not derive them anew.
 - **Paseo, Claude accounts** (`server/claude-accounts.ts`): `agent.turn.before` (any new turn ends an agent's
   wait for an account); the Paseo handle of every hook and call, kept for timers (`server/plugin.ts` hands it in
   from each hook); `agent.turn.after` with `outcome.kind` `failed` (the only sign of an agent at its limit);
-  `server.notifications.send` with `key` and `open`;
+  `server.notifications.send` with `key` and `open`; `paseo.agents.ref(…).refresh()` and the snapshot's `model`
+  and `runtimeInfo.model` (the model an agent's account is checked with);
   `registerUsageSource` (global and session scope with the agent's `env`, `cacheTtlMs`, the report fields
   `windows`, `runsOutAt`, `planLabel`, `details`, `observedAt`); the open hook seeing a reload as a new open.
 - **Claude gateway and Anthropic** (not watched by the script; check by hand when a check starts failing): the
-  `anthropic-ratelimit-unified-*` headers, `anthropic-beta: oauth-2025-04-20`, the model `claude-haiku-5-5`, and
-  the gateway contract in `docs/claude-accounts.md`.
+  `anthropic-ratelimit-unified-*` headers (each window's `-utilization`, `-reset` and `-status`; further windows
+  such as `7d_oi` that only a request for their model shows), `anthropic-beta: oauth-2025-04-20`, the model
+  `claude-haiku-5-5`, and the gateway contract in `docs/claude-accounts.md`.
 - **Infisical:** every call, field, limit and error code in `docs/infisical-api.md`; the universal-auth login and
   its rate limits; the variables a launch gets (`server/env.ts`).
 - **Proxy** (`Infisical/cli`): proxy credentials, the `X-Agent-Vault-*` headers, `session_invalid`, how fast a

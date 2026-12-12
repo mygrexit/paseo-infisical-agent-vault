@@ -6,11 +6,27 @@ import type { ClaudeAccount } from "./claude-settings";
  * the settings page alike. Times are milliseconds since the epoch.
  */
 
-/** One limit window as an answer reported it: the share used (1 = all) and when it starts anew. */
+/**
+ * One limit window as an answer reported it: the share used (1 = all), when it starts anew, and
+ * whether it refused that request (only set when it did).
+ */
 export interface WindowReading {
   used: number;
   resetsAt: number;
+  rejected?: true;
 }
+
+/**
+ * A window besides the 5-hour and the weekly one, such as one model's own weekly window (`7d_oi`):
+ * its key as the headers name it. Which models it counts for, the answer does not say; only a
+ * refusal tells that it counts for the model of that request.
+ */
+export interface OtherWindow extends WindowReading {
+  key: string;
+}
+
+/** The model of the general check: the smallest, answering with one token. */
+export const PROBE_MODEL = "claude-haiku-5-5";
 
 /** Why a usage check gave no numbers. */
 export const CHECK_ERRORS = [
@@ -29,7 +45,15 @@ export type CheckError = (typeof CHECK_ERRORS)[number];
 
 /** One usage check: numbers, or why there are none. Never a text of the answer. */
 export type Reading =
-  | { at: number; kind: "ok"; fiveHour: WindowReading | null; week: WindowReading | null; rejected: boolean }
+  | {
+      at: number;
+      kind: "ok";
+      fiveHour: WindowReading | null;
+      week: WindowReading | null;
+      rejected: boolean;
+      /** Any further windows the answer named; left out when there were none. */
+      others?: OtherWindow[];
+    }
   | { at: number; kind: "error"; error: CheckError; status: number | null; retryAt: number | null };
 
 /** An answer as the check saw it: the status and the headers, names in lower case; or no answer. */
@@ -57,12 +81,30 @@ const FIVE_HOUR_MS = 5 * HOUR;
 const WEEK_MS = 7 * DAY;
 const UNIFIED = "anthropic-ratelimit-unified-";
 
-function windowFrom(headers: Readonly<Record<string, string>>, key: "5h" | "7d"): WindowReading | null {
+/** A window's key in the headers: a length in hours or days, and what it counts for, such as `7d_oi`. */
+export const WINDOW_KEY = /^[0-9]{1,3}[hd](?:_[a-z0-9]{1,16})?$/;
+/** At most this many further windows are kept of one answer. */
+const OTHER_WINDOWS = 8;
+
+function windowFrom(headers: Readonly<Record<string, string>>, key: string): WindowReading | null {
   const used = Number(headers[`${UNIFIED}${key}-utilization`]);
   const reset = Number(headers[`${UNIFIED}${key}-reset`]);
   if (!headers[`${UNIFIED}${key}-utilization`] || !Number.isFinite(used) || used < 0) return null;
   if (!headers[`${UNIFIED}${key}-reset`] || !Number.isFinite(reset) || reset <= 0) return null;
-  return { used, resetsAt: reset * 1000 };
+  return { used, resetsAt: reset * 1000, ...(headers[`${UNIFIED}${key}-status`] === "rejected" ? { rejected: true } : {}) };
+}
+
+/** The windows of an answer besides the 5-hour and the weekly one, by key. */
+function otherWindows(headers: Readonly<Record<string, string>>): OtherWindow[] {
+  const keys = Object.keys(headers)
+    .map((name) => name.startsWith(UNIFIED) && name.endsWith("-utilization") ? name.slice(UNIFIED.length, -"-utilization".length) : "")
+    .filter((key) => WINDOW_KEY.test(key) && key !== "5h" && key !== "7d")
+    .sort()
+    .slice(0, OTHER_WINDOWS);
+  return keys.flatMap((key) => {
+    const window = windowFrom(headers, key);
+    return window ? [{ key, ...window }] : [];
+  });
 }
 
 /**
@@ -98,9 +140,10 @@ export function classify(answer: CheckAnswer, at: number): Reading {
   if (vaultError) return error("gateway", status);
   const fiveHour = windowFrom(headers, "5h");
   const week = windowFrom(headers, "7d");
+  const others = otherWindows(headers);
   const rejected = status === 429 || headers[`${UNIFIED}status`] === "rejected";
-  if ((status >= 200 && status < 300) || (status === 429 && (fiveHour || week))) {
-    return { at, kind: "ok", fiveHour, week, rejected };
+  if ((status >= 200 && status < 300) || (status === 429 && (fiveHour || week || others.length > 0))) {
+    return { at, kind: "ok", fiveHour, week, rejected, ...(others.length > 0 ? { others } : {}) };
   }
   if (status === 429) {
     const after = Number(headers["retry-after"]);
@@ -124,15 +167,20 @@ function windowsOf(reading: Reading & { kind: "ok" }): WindowReading[] {
 
 /**
  * When the limit a check found ends, judged at the time of the check; null when it found none. A
- * full window ends at its reset (the latest, if both are full); a refusal without a full window at
+ * full 5-hour or weekly window ends at its reset (the latest, if both are full). A refusal ends
+ * with the windows that refused (any window, such as a model's own); without such a window, at
  * the earliest reset that was still ahead then, or ten minutes after the check when the answer
- * named none.
+ * named none. A further window that is full without refusing counts for other models: it limits
+ * nothing here.
  */
 function limitEnd(reading: Reading): number | null {
   if (reading.kind === "error") return reading.error === "limited" ? (reading.retryAt ?? reading.at + CHECK_EVERY_MS) : null;
   const windows = windowsOf(reading);
   const full = windows.filter((w) => w.used >= 1).map((w) => w.resetsAt);
-  if (full.length > 0) return Math.max(...full);
+  const refused = reading.rejected
+    ? [...windows, ...(reading.others ?? [])].filter((w) => w.rejected).map((w) => w.resetsAt)
+    : [];
+  if (full.length + refused.length > 0) return Math.max(...full, ...refused);
   if (!reading.rejected) return null;
   const ahead = windows.map((w) => w.resetsAt).filter((t) => t > reading.at);
   return ahead.length > 0 ? Math.min(...ahead) : reading.at + CHECK_EVERY_MS;
@@ -239,6 +287,54 @@ function tokenFit(account: ClaudeAccount, now: number): boolean {
 
 export type Histories = Readonly<Record<string, readonly Reading[]>>;
 
+/** The checks made with the model of an agent, per account and model. */
+export type ModelChecks = Readonly<Record<string, Readonly<Record<string, readonly Reading[]>>>>;
+
+/** A model to judge accounts for, with the checks made with it. */
+export interface ModelView {
+  model: string;
+  checks: ModelChecks;
+}
+
+/** A Claude model id an account can be checked with; `[1m]` and the like after it are dropped. */
+export const MODEL_ID = /^claude-[a-z0-9-]{1,64}$/;
+
+/**
+ * The model to check an agent's account with, from Paseo's snapshot of the agent: the model it
+ * runs with, else the one it was set to. Null when that is no model id (an alias such as `opus`,
+ * or none), or the general check's own model, which the general check covers.
+ */
+export function modelOfAgent(agent: { model?: string | null; runtimeInfo?: { model?: string | null } | null }): string | null {
+  for (const raw of [agent.runtimeInfo?.model, agent.model]) {
+    const model = raw?.replace(/\[[^\]]*\]$/, "");
+    if (model && MODEL_ID.test(model)) return model === PROBE_MODEL ? null : model;
+  }
+  return null;
+}
+
+/**
+ * An account as the checks show it for an agent's model: the general check, unless a check made
+ * with that model finds the account at its limit. Without a model, the general check alone.
+ */
+export function stateFor(histories: Histories, name: string, now: number, view?: ModelView | null): AccountState {
+  const general = accountState(histories[name] ?? [], now);
+  if (!view || general.kind !== "ok") return general;
+  const own = accountState(view.checks[name]?.[view.model] ?? [], now);
+  return own.kind === "limited" ? own : general;
+}
+
+function viewOf(model: string | null | undefined, checks: ModelChecks | undefined): ModelView | null {
+  return model && checks ? { model, checks } : null;
+}
+
+/**
+ * The model to note on a move off `from`: the agent's, when `from` is at that model's own limit
+ * only (the general check finds room), so the move ends once a check with that model finds room.
+ */
+export function limitModel(histories: Histories, from: string, now: number, model: string | null | undefined): { model?: string } {
+  return model && accountState(histories[from] ?? [], now).kind !== "limited" ? { model } : {};
+}
+
 export type Recommendation =
   | { kind: "pick"; name: string; lastsUntil: number | null }
   | { kind: "none"; firstFree: { name: string; at: number } | null };
@@ -255,12 +351,13 @@ export function recommend(
   histories: Histories,
   now: number,
   exclude: readonly string[] = [],
+  view: ModelView | null = null,
 ): Recommendation {
   const candidates = accounts.filter((a) => a.autoSelect && !exclude.includes(a.name) && tokenFit(a, now));
   const scored: { name: string; lastsUntil: number | null; week: number; fiveHour: number }[] = [];
   let firstFree: { name: string; at: number } | null = null;
   for (const account of candidates) {
-    const state = accountState(histories[account.name] ?? [], now);
+    const state = stateFor(histories, account.name, now, view);
     if (state.kind === "limited" && (!firstFree || state.until < firstFree.at)) {
       firstFree = { name: account.name, at: state.until };
     }
@@ -289,6 +386,14 @@ export interface Override {
   until: number;
   /** When the switch was made. */
   at: number;
+  /** The model whose limit `from` was at, when it was that model's own. */
+  model?: string;
+}
+
+/** Which model an agent is judged for, and the checks made with it; both optional. */
+interface ForModel {
+  model?: string | null;
+  modelChecks?: ModelChecks;
 }
 
 export type SwitchDecision =
@@ -303,7 +408,7 @@ export type SwitchDecision =
  * switching on, only when `from` is at its limit, at most once per cooldown, and only to an account
  * `recommend` picks. Otherwise it says why not, and when an account is free again.
  */
-export function decideSwitch(input: {
+export function decideSwitch(input: ForModel & {
   from: string;
   autoSwitch: boolean;
   accounts: readonly ClaudeAccount[];
@@ -313,12 +418,13 @@ export function decideSwitch(input: {
 }): SwitchDecision {
   const { from, accounts, histories, now } = input;
   if (!input.autoSwitch) return { kind: "off" };
-  const state = accountState(histories[from] ?? [], now);
+  const view = viewOf(input.model, input.modelChecks);
+  const state = stateFor(histories, from, now, view);
   if (state.kind !== "limited") return { kind: "not-limited" };
   if (input.lastSwitchAt !== null && now - input.lastSwitchAt < SWITCH_COOLDOWN_MS) {
     return { kind: "cooldown", until: input.lastSwitchAt + SWITCH_COOLDOWN_MS };
   }
-  const pick = recommend(accounts, histories, now, [from]);
+  const pick = recommend(accounts, histories, now, [from], view);
   if (pick.kind === "pick") return { kind: "switch", to: pick.name, limitedUntil: state.until };
   // The agent's own account counts too: it may be the one free first.
   const own = { name: from, at: state.until };
@@ -327,28 +433,47 @@ export function decideSwitch(input: {
 }
 
 /**
- * The account an agent gets when it opens: its override while the account it left is at its
- * limit, else `chosen` (its project's or the active one). With automatic switching on and that
- * account at its limit (the override's too), the account `recommend` picks instead, which becomes
- * its override.
+ * Whether an agent still keeps the account it was moved to: until the reset the move named, while
+ * the account it was moved to is listed, and while the account it left is not found with room by
+ * a check (for the model of the move, when that was the limit, else for the agent's).
  */
-export function accountAtOpen(input: {
+export function overrideHolds(
+  override: Override,
+  input: ForModel & { accounts: readonly ClaudeAccount[]; histories: Histories; now: number },
+): boolean {
+  const { accounts, histories, now } = input;
+  if (override.until <= now || !accounts.some((a) => a.name === override.account)) return false;
+  const view = viewOf(override.model ?? input.model, input.modelChecks);
+  return stateFor(histories, override.from, now, view).kind !== "ok";
+}
+
+/**
+ * The account an agent gets when it opens: its override while that holds (`overrideHolds`), else
+ * `chosen` (its project's or the active one); `endOverride` when an override ended early. With
+ * automatic switching on and that account at its limit for the agent's model (the override's
+ * too), the account `recommend` picks instead, which becomes its override.
+ */
+export function accountAtOpen(input: ForModel & {
   chosen: string | null;
   override: Override | null;
   autoSwitch: boolean;
   accounts: readonly ClaudeAccount[];
   histories: Histories;
   now: number;
-}): { account: string | null; newOverride: Override | null } {
+}): { account: string | null; newOverride: Override | null; endOverride?: true } {
   const { override, accounts, histories, now } = input;
-  const live = override && override.until > now && accounts.some((a) => a.name === override.account);
-  const current = live ? override.account : input.chosen;
-  if (!current || !input.autoSwitch) return { account: current, newOverride: null };
-  const state = accountState(histories[current] ?? [], now);
-  if (state.kind !== "limited") return { account: current, newOverride: null };
-  const pick = recommend(accounts, histories, now, [current]);
-  if (pick.kind !== "pick") return { account: current, newOverride: null };
-  return { account: pick.name, newOverride: { account: pick.name, from: current, until: state.until, at: now } };
+  const holds = override !== null && overrideHolds(override, input);
+  // Ended before the reset it named: the account it left has room again.
+  const ended = override !== null && !holds && override.until > now ? { endOverride: true as const } : {};
+  const current = holds ? override.account : input.chosen;
+  if (!current || !input.autoSwitch) return { account: current, newOverride: null, ...ended };
+  const view = viewOf(input.model, input.modelChecks);
+  const state = stateFor(histories, current, now, view);
+  if (state.kind !== "limited") return { account: current, newOverride: null, ...ended };
+  const pick = recommend(accounts, histories, now, [current], view);
+  if (pick.kind !== "pick") return { account: current, newOverride: null, ...ended };
+  const newOverride = { account: pick.name, from: current, until: state.until, at: now, ...limitModel(histories, current, now, view?.model) };
+  return { account: pick.name, newOverride };
 }
 
 /** An agent that stopped at its account's limit with no other account free, waiting to go on. */
@@ -365,7 +490,7 @@ export interface Waiting {
  * would get as it opens, once that one has room by a check made after the limit (not merely by a
  * reset that passed).
  */
-export function resumeAccount(input: {
+export function resumeAccount(input: ForModel & {
   waiting: Waiting;
   chosen: string | null;
   override: Override | null;
@@ -376,7 +501,7 @@ export function resumeAccount(input: {
 }): string | null {
   const { account } = accountAtOpen(input);
   if (!account) return null;
-  return accountState(input.histories[account] ?? [], input.now).kind === "ok" ? account : null;
+  return stateFor(input.histories, account, input.now, viewOf(input.model, input.modelChecks)).kind === "ok" ? account : null;
 }
 
 /** The window lengths, for Paseo's usage cards. */

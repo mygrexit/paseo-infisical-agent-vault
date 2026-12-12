@@ -60,6 +60,8 @@ export function createHarness(initial: Partial<Settings>, claudeInitial: Partial
   const sent: Array<{ id: string; text: string }> = [];
   /** Agents whose reload or send fails. */
   const failingAgents = new Set<string>();
+  /** The model each agent runs with, as Paseo's snapshot of the agent reports it; none when not set. */
+  const agentModels = new Map<string, string | null>();
   let usageSource: any = null;
 
   const workspaces = new Map<string, FakeWorkspace>();
@@ -81,6 +83,7 @@ export function createHarness(initial: Partial<Settings>, claudeInitial: Partial
     },
     agents: {
       ref: (id: string) => ({
+        refresh: async () => ({ agent: { id, model: agentModels.get(id) ?? null }, project: null }),
         reload: async () => {
           if (failingAgents.has(id)) throw new Error(`agent ${id} could not be reloaded`);
           reloaded.push(id);
@@ -142,6 +145,7 @@ export function createHarness(initial: Partial<Settings>, claudeInitial: Partial
     reloaded,
     sent,
     failingAgents,
+    agentModels,
     notifications,
     usageSource: () => usageSource,
     metadataWrites,

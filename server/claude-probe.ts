@@ -1,8 +1,7 @@
-import type { CheckAnswer } from "../shared/claude-model";
+import { PROBE_MODEL, type CheckAnswer } from "../shared/claude-model";
 import { anySignal, timeoutSignal } from "./signal";
 
-/** The model of the usage check: the smallest, answering with one token. */
-export const PROBE_MODEL = "claude-haiku-5-5";
+export { PROBE_MODEL };
 export const PROBE_TIMEOUT_MS = 10_000;
 
 /** The headers the check reads; every other header of the answer is dropped unread. */
@@ -18,11 +17,17 @@ function keep(name: string): boolean {
 /**
  * One usage check of an account: a request for one token at `url` (made by `probeUrl` from the
  * settings, nothing else), as Claude Code makes it, with a placeholder where the token goes, since
- * the proxy behind the gateway puts the account's token in. Returns the status and the headers
- * the check reads; the body is dropped unread. Follows no redirect, so it never reaches another
- * address.
+ * the proxy behind the gateway puts the account's token in. Asks `model`: the small general one,
+ * or the model of an agent, whose own limits only a request for it shows. Returns the status and
+ * the headers the check reads; the body is dropped unread. Follows no redirect, so it never
+ * reaches another address.
  */
-export async function probe(url: string, signal?: AbortSignal, fetchImpl: typeof fetch = fetch): Promise<CheckAnswer> {
+export async function probe(
+  url: string,
+  signal?: AbortSignal,
+  fetchImpl: typeof fetch = fetch,
+  model: string = PROBE_MODEL,
+): Promise<CheckAnswer> {
   const timeout = timeoutSignal(PROBE_TIMEOUT_MS);
   // `signal` lives as long as the plugin: every check takes its listener off again.
   const { signal: combined, release } = anySignal([signal, timeout]);
@@ -39,7 +44,7 @@ export async function probe(url: string, signal?: AbortSignal, fetchImpl: typeof
         authorization: "Bearer placeholder",
       },
       body: JSON.stringify({
-        model: PROBE_MODEL,
+        model,
         max_tokens: 1,
         system: "You are Claude Code, Anthropic's official CLI for Claude.",
         messages: [{ role: "user", content: "hi" }],

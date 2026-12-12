@@ -91,7 +91,7 @@ notes() {
 }
 
 # What the plugin uses from Paseo (server/plugin.ts, index.*, shared/, client/; see SKILL.md step 2).
-PASEO_ANY='addHook|agent\.open\.before|terminal\.create\.before|command\.run\.before|workspace\.create\.after|agent\.close\.after|agent\.archive\.after|registerSettings|defineSettings|defineRpc|setMetadata|reload\(|untrusted|purpose|PASEO_HOME|plugin-?data|dataDir|SIGTERM|shutdown|useRpc|useSettings|useProjects?\b|useWorkspace|useToast|Settings(Action|Card|Row|Switch|Input)|WorkspaceRowBadge|PluginTheme|PluginSurfaceProps|PluginWorkspace|PluginServerContext|PluginHookContext|PluginClientContext|agent\.turn\.after|agent\.turn\.before|outcome|registerUsageSource|Usage(Report|Window|Detail|Account|Scope|Source)|runsOutAt|cacheTtlMs|notifications|addSettingsScreen|openSettings|SettingsSelect|scope: "device"'
+PASEO_ANY='addHook|agent\.open\.before|terminal\.create\.before|command\.run\.before|workspace\.create\.after|agent\.close\.after|agent\.archive\.after|registerSettings|defineSettings|defineRpc|setMetadata|reload\(|untrusted|purpose|PASEO_HOME|plugin-?data|dataDir|SIGTERM|shutdown|useRpc|useSettings|useProjects?\b|useWorkspace|useToast|Settings(Action|Card|Row|Switch|Input)|WorkspaceRowBadge|PluginTheme|PluginSurfaceProps|PluginWorkspace|PluginServerContext|PluginHookContext|PluginClientContext|agent\.turn\.after|agent\.turn\.before|outcome|runtimeInfo|registerUsageSource|Usage(Report|Window|Detail|Account|Scope|Source)|runsOutAt|cacheTtlMs|notifications|addSettingsScreen|openSettings|SettingsSelect|scope: "device"'
 PASEO_REMOVED='export |handle|workspaces|agents|env|stop'
 
 # --- Paseo ---------------------------------------------------------------------------------------

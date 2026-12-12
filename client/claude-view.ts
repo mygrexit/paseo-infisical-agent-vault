@@ -1,6 +1,7 @@
 import {
   accountState,
   recommend,
+  stateFor,
   tokenExpiry,
   usedTone,
   type AccountState,
@@ -9,7 +10,16 @@ import {
 } from "../shared/claude-model";
 import type { ClaudeStatus, SwitchEvent } from "../shared/claude-rpc";
 import { accountLabel, gatewayUrlProblem, type ClaudeAccount, type ClaudeSettings } from "../shared/claude-settings";
-import { checkErrorShort, checkErrorText, GOES_ON_BY_ITSELF, LIMIT_REACHED, NO_GATEWAY, NOT_CHECKED, tokenText } from "../shared/claude-texts";
+import {
+  checkErrorShort,
+  checkErrorText,
+  GOES_ON_BY_ITSELF,
+  LIMIT_REACHED,
+  NO_GATEWAY,
+  NOT_CHECKED,
+  tokenText,
+  windowLabel,
+} from "../shared/claude-texts";
 import { clock } from "./clock";
 import type { Tone } from "./colors";
 
@@ -36,6 +46,8 @@ export interface AccountView {
   standing: Standing;
   pill: { tone: Tone; word: string };
   meters: MeterView[];
+  /** A line for each model at a limit of its own on this account, while the account has room for others. */
+  models: string[];
   /** What went wrong and what to do, or why there are no numbers. */
   notice: { text: string; tone: "warning" | "danger" } | null;
   token: { text: string; tone: "ok" | "warning" | "danger" };
@@ -107,7 +119,15 @@ export function accountViews(settings: ClaudeSettings, status: ClaudeStatus | nu
     const meters = [
       meter("5-hour limit", numbers?.fiveHour ?? null, ok?.fiveHourRunsOut ?? null, now),
       meter("Weekly limit", numbers?.week ?? null, ok?.weekRunsOut ?? null, now),
+      ...(numbers?.others ?? []).map((w) => meter(windowLabel(w.key).label, w, null, now)),
     ].filter((m): m is MeterView => m !== null);
+    const checks = status?.models ?? {};
+    const models = state.kind === "limited" ? [] : Object.keys(checks[account.name] ?? {}).sort().flatMap((model) => {
+      const own = stateFor(status?.histories ?? {}, account.name, now, { model, checks });
+      return own.kind === "limited"
+        ? [`${model}: at its limit here, free again at ${clock(own.until, now)}. Agents with other models still have room.`]
+        : [];
+    });
     if (state.kind === "limited") for (const m of meters) if (m.percent >= 100) m.tone = "danger";
     const notice = !gateway
       ? { text: NO_GATEWAY, tone: "warning" as const }
@@ -129,6 +149,7 @@ export function accountViews(settings: ClaudeSettings, status: ClaudeStatus | nu
       standing,
       pill: PILLS[standing],
       meters,
+      models,
       notice,
       token: expiry
         ? { text: `Token ${tokenText(expiry.expiresAt, expiry.daysLeft, now)}`, tone: expiry.tone }

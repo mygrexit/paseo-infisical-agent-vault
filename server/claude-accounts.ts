@@ -9,9 +9,13 @@ import {
   decideSwitch,
   limitedUntil,
   limitEnded,
+  limitModel,
   MINUTE,
+  modelOfAgent,
+  overrideHolds,
   recommend,
   resumeAccount,
+  stateFor,
   type CheckAnswer,
   type Reading,
 } from "../shared/claude-model";
@@ -46,8 +50,8 @@ export interface ClaudeDeps {
   dataDir: string;
   /** The workspace's project and trust, or null when it cannot be told. */
   workspace: (paseo: PaseoApi, workspaceId: string) => Promise<WorkspaceFacts | null>;
-  /** Replaces the usage check's request, for tests. */
-  probe?: (url: string, signal?: AbortSignal) => Promise<CheckAnswer>;
+  /** Replaces the usage check's request, for tests; `model` is the general check's when not given. */
+  probe?: (url: string, signal?: AbortSignal, model?: string) => Promise<CheckAnswer>;
   /** Runs `round` every `ms`; returns what cancels it. */
   every: (ms: number, round: () => void) => () => void;
   /** Runs `run` once after `ms`; returns what cancels it. */
@@ -68,6 +72,9 @@ interface AgentRecord {
   projectName: string | null;
 }
 
+/** How long an agent's open waits at most for Paseo to say which model the agent uses. */
+const MODEL_LOOKUP_MS = 2_000;
+
 /** How long a warning or hint about one account and one state is not repeated. */
 const NOTICE_QUIET_MS = 30 * MINUTE;
 
@@ -87,7 +94,7 @@ const usageInput = z.object({ account: z.string().regex(ACCOUNT_NAME) }).strict(
  */
 export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDeps) {
   const { now, log } = deps;
-  const probe = deps.probe ?? realProbe;
+  const probe = deps.probe ?? ((url: string, signal?: AbortSignal, model?: string) => realProbe(url, signal, fetch, model));
   const store = new ClaudeStore(deps.dataDir, log);
   const handle = server.registerSettings(claudeSettingsDefinition);
   let settings: ClaudeSettings = DEFAULT_CLAUDE_SETTINGS;
@@ -95,6 +102,11 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
   const stopping = new AbortController();
   const inFlight = new Map<string, Promise<Reading | null>>();
   const agents = new Map<string, AgentRecord>();
+  /**
+   * The model each agent uses, as Paseo last said, for agents whose model has limits of its own to
+   * check (`modelOfAgent`). Kept while the agent is closed, as it may wait for an account.
+   */
+  const agentModels = new Map<string, string>();
   /** Notices sent, by key, with when; so one state of one account is told once in a while. */
   const told = new Map<string, number>();
   let round: Promise<void> | null = null;
@@ -132,29 +144,48 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
   const known = (name: string) => settings.accounts.some((a) => a.name === name);
   const label = (name: string) => accountLabel(settings, name);
 
+  /** The checks of `account`: the general ones, or those made with `model`. */
+  function historyOf(account: string, model: string | null = null): readonly Reading[] {
+    return model ? (store.modelChecks()[account]?.[model] ?? []) : store.history(account);
+  }
+
+  /** The models agents use now whose own limits are checked: open agents', and waiting agents'. */
+  function modelsInUse(): string[] {
+    const ids = new Set([...agents.keys(), ...Object.keys(store.waiting())]);
+    return [...new Set([...ids].map((id) => agentModels.get(id)).filter((m): m is string => !!m))];
+  }
+
   /**
-   * The newest check of `account`, made now unless one is younger than `maxAgeMs`. Checks of
-   * one account never run side by side. Null when the account or the gateway address is not set.
+   * The newest check of `account`, made now unless one is younger than `maxAgeMs`: the general
+   * check, or one with `model` (an agent's, whose own limits only a request for it shows). Checks
+   * of one account and model never run side by side. Null when the account or the gateway address
+   * is not set.
    */
-  function check(account: string, maxAgeMs = CHECK_EVERY_MS): Promise<Reading | null> {
+  function check(account: string, maxAgeMs = CHECK_EVERY_MS, model: string | null = null): Promise<Reading | null> {
     const url = probeUrl(settings.gatewayUrl, account);
     if (!url || !known(account) || stopped) return Promise.resolve(null);
-    const latest = store.history(account).at(-1);
+    const latest = historyOf(account, model).at(-1);
     if (latest && now() - latest.at < maxAgeMs) return Promise.resolve(latest);
-    const running = inFlight.get(account);
+    const key = model ? `${account} ${model}` : account;
+    const running = inFlight.get(key);
     if (running) return running;
     const work = (async () => {
-      const answer = await probe(url, stopping.signal);
+      const answer = await probe(url, stopping.signal, model ?? undefined);
       if (stopped) return null;
       const reading = classify(answer, now());
-      await store.addReading(account, reading);
-      planResetCheck(account);
+      if (model) await store.addModelReading(account, model, reading);
+      else await store.addReading(account, reading);
+      planResetCheck(account, model);
       resumeWaiting();
       return reading;
-    })().finally(() => inFlight.delete(account));
-    inFlight.set(account, work);
+    })().finally(() => inFlight.delete(key));
+    inFlight.set(key, work);
     return work;
   }
+
+  /** How old a check may be before a round makes it again: not at all once the limit it found has ended. */
+  const roundAge = (account: string, model: string | null, maxAgeMs: number) =>
+    limitEnded(historyOf(account, model), now()) ? 0 : maxAgeMs;
 
   /** One round: every account, one after another, unless its last check is recent. */
   function runRound(maxAgeMs = CHECK_EVERY_MS - MINUTE): Promise<void> {
@@ -162,13 +193,15 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
       round = (async () => {
         await ready;
         await store.pruneOverrides(now());
+        // Every account, also one at its limit: it may have been reset early, and a refusal costs nothing.
         for (const account of settings.accounts) {
-          if (stopped) break;
-          // A limit that ended since the last check: its numbers are from before the reset.
-          const maxAge = limitEnded(store.history(account.name), now()) ? 0 : maxAgeMs;
-          await check(account.name, maxAge).catch((error: Error) =>
-            log(`could not check Claude account ${account.name}: ${error.message}`),
-          );
+          for (const model of [null, ...modelsInUse()]) {
+            if (stopped) break;
+            // A limit that ended since the last check: its numbers are from before the reset.
+            await check(account.name, roundAge(account.name, model, maxAgeMs), model).catch((error: Error) =>
+              log(`could not check Claude account ${account.name}${model ? ` with ${model}` : ""}: ${error.message}`),
+            );
+          }
         }
       })().finally(() => (round = null));
     }
@@ -179,7 +212,10 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
     if (settings.probe && settings.gatewayUrl) void runRound();
   });
   void ready.then(() => {
-    for (const account of settings.accounts) planResetCheck(account.name);
+    for (const account of settings.accounts) {
+      planResetCheck(account.name);
+      for (const model of Object.keys(store.modelChecks()[account.name] ?? {})) planResetCheck(account.name, model);
+    }
     if (settings.probe && settings.gatewayUrl) void runRound();
   });
 
@@ -188,19 +224,43 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
    * room again then and not only at the next round. Checks run while the timed checks are on, or
    * while an agent waits for an account.
    */
-  function planResetCheck(account: string): void {
-    const until = limitedUntil(store.history(account).at(-1), now());
-    const planned = resetChecks.get(account);
+  function planResetCheck(account: string, model: string | null = null): void {
+    const until = limitedUntil(historyOf(account, model).at(-1), now());
+    const key = model ? `${account} ${model}` : account;
+    const planned = resetChecks.get(key);
     if (planned && planned.at === until) return;
     planned?.cancel();
-    resetChecks.delete(account);
+    resetChecks.delete(key);
     if (until === null || stopped) return;
     const cancel = deps.later(until - now() + AFTER_RESET_MS, () => {
-      resetChecks.delete(account);
+      resetChecks.delete(key);
       if (!settings.probe && Object.keys(store.waiting()).length === 0) return;
-      void check(account, 0).catch((error: Error) => log(`could not check Claude account ${account} after its reset: ${error.message}`));
+      if (model && !modelsInUse().includes(model)) return;
+      void check(account, 0, model).catch((error: Error) => log(`could not check Claude account ${account} after its reset: ${error.message}`));
     });
-    resetChecks.set(account, { at: until, cancel });
+    resetChecks.set(key, { at: until, cancel });
+  }
+
+  /**
+   * The model to check an agent's account with, as Paseo's snapshot of the agent says (see
+   * `modelOfAgent`); the one noted before when Paseo does not answer in time.
+   */
+  async function learnModel(paseo: PaseoApi, agentId: string): Promise<string | null> {
+    let cancel = () => {};
+    const snapshot = await Promise.race([
+      // Started inside the promise, so a Paseo without `refresh` only leaves the model unknown.
+      Promise.resolve()
+        .then(() => paseo.agents.ref(agentId).refresh())
+        .then((result) => result?.agent ?? null)
+        .catch(() => null),
+      new Promise<null>((resolve) => (cancel = deps.later(MODEL_LOOKUP_MS, () => resolve(null)))),
+    ]);
+    cancel();
+    if (!snapshot) return agentModels.get(agentId) ?? null;
+    const model = modelOfAgent(snapshot);
+    if (model) agentModels.set(agentId, model);
+    else agentModels.delete(agentId);
+    return model;
   }
 
   /** Opens an agent again, so it starts with its account now, and tells it to go on; the error, if any. */
@@ -238,6 +298,8 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
           autoSwitch: settings.autoSwitch,
           accounts: settings.accounts,
           histories: store.histories(),
+          model: agentModels.get(agentId) ?? null,
+          modelChecks: store.modelChecks(),
           now: at,
         });
         if (!account) continue;
@@ -269,7 +331,14 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
   /** The account an agent would get if it opened now, without any switch: for "reopen to change". */
   function expectedFor(agentId: string, record: AgentRecord): string | null {
     const override = store.override(agentId);
-    if (override && override.until > now() && known(override.account)) return override.account;
+    const input = {
+      accounts: settings.accounts,
+      histories: store.histories(),
+      model: agentModels.get(agentId) ?? null,
+      modelChecks: store.modelChecks(),
+      now: now(),
+    };
+    if (override && overrideHolds(override, input)) return override.account;
     return chosenAccount(settings, record.projectId);
   }
 
@@ -296,16 +365,27 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
       }
     }
     const chosen = chosenAccount(settings, facts?.projectId ?? null);
-    // An account whose limit ended since its last check is checked first, so a start right after
-    // the reset gets it rather than another account or a full one; side by side, and not for long.
-    const moved = store.override(request.agentId)?.account;
-    const ended = [...new Set([chosen, moved])].filter((n): n is string => !!n && limitEnded(store.history(n), now()));
-    if (ended.length > 0) {
+    const model = await learnModel(paseo, request.agentId);
+    // Checked first, side by side and not for long: an account whose limit ended since its last
+    // check, so a start right after the reset gets it rather than another account or a full one;
+    // and, for an agent whose model has limits of its own, the accounts it may get, with that model.
+    const override = store.override(request.agentId);
+    const near = [...new Set([chosen, override?.account, override?.from])].filter((n): n is string => !!n);
+    const fresh: Array<[string, number, string | null]> = near
+      .filter((name) => limitEnded(store.history(name), now()))
+      .map((name) => [name, 0, null]);
+    const far = settings.autoSwitch ? settings.accounts.filter((a) => a.autoSelect).map((a) => a.name) : [];
+    for (const m of new Set([model, override?.model].filter((x): x is string => !!x))) {
+      for (const name of new Set([...near, ...far])) fresh.push([name, roundAge(name, m, CHECK_EVERY_MS - MINUTE), m]);
+    }
+    if (fresh.length > 0) {
       let cancel = () => {};
       await Promise.race([
         Promise.all(
-          ended.map((name) =>
-            check(name, 0).catch((error: Error) => log(`could not check Claude account ${name} before agent ${request.agentId} opens: ${error.message}`)),
+          fresh.map(([name, maxAge, m]) =>
+            check(name, maxAge, m).catch((error: Error) =>
+              log(`could not check Claude account ${name}${m ? ` with ${m}` : ""} before agent ${request.agentId} opens: ${error.message}`),
+            ),
           ),
         ),
         new Promise<void>((resolve) => (cancel = deps.later(OPEN_CHECK_WAIT_MS, resolve))),
@@ -313,14 +393,20 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
       cancel();
     }
     const at = now();
-    const { account, newOverride } = accountAtOpen({
+    const { account, newOverride, endOverride } = accountAtOpen({
       chosen,
       override: store.override(request.agentId),
       autoSwitch: settings.autoSwitch,
       accounts: settings.accounts,
       histories: store.histories(),
+      model,
+      modelChecks: store.modelChecks(),
       now: at,
     });
+    if (endOverride && !newOverride) {
+      void store.setOverride(request.agentId, null);
+      log(`agent ${request.agentId} is back on its usual Claude account: the one it was moved off has room again`);
+    }
     if (!account) {
       agents.delete(request.agentId);
       return null;
@@ -363,12 +449,15 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
     if (!record || background || stopped) return;
     const from = record.account;
     const turn = turns.get(agentId) ?? 0;
-    // A check of its own after the failure; agents that stop at once share it.
-    await check(from, 0);
+    const model = await learnModel(paseo, agentId);
+    // A check of its own after the failure, and one with its model, whose own limit the general
+    // check does not show; agents that stop at once share them.
+    await Promise.all([check(from, 0), model ? check(from, 0, model) : null]);
     // Someone wrote to it meanwhile: the new turn is theirs, and the agent is left alone.
     if ((turns.get(agentId) ?? 0) !== turn) return;
     const at = now();
     const override = store.override(agentId);
+    const forModel = { model, modelChecks: store.modelChecks() };
     const decision = decideSwitch({
       from,
       autoSwitch: settings.autoSwitch,
@@ -376,15 +465,17 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
       histories: store.histories(),
       lastSwitchAt: override?.at ?? null,
       now: at,
+      ...forModel,
     });
     switch (decision.kind) {
       case "not-limited":
         return;
       case "off":
       case "cooldown": {
-        const state = accountState(store.history(from), at);
+        const view = model ? { model, checks: forModel.modelChecks } : null;
+        const state = stateFor(store.histories(), from, at, view);
         if (state.kind !== "limited") return;
-        const other = recommend(settings.accounts, store.histories(), at, [from]);
+        const other = recommend(settings.accounts, store.histories(), at, [from], view);
         notify(
           `hint:${from}:${state.until}`,
           notifications.hint(label(from), state.until, other.kind === "pick" ? label(other.name) : null, at),
@@ -398,7 +489,13 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
         notify(`full:${agentId}:${decision.limitedUntil}`, notifications.allFull(label(from), decision.firstFree && { name: label(decision.firstFree.name), at: decision.firstFree.at }, at), agentId);
         return;
       case "switch": {
-        await store.setOverride(agentId, { account: decision.to, from, until: decision.limitedUntil, at });
+        await store.setOverride(agentId, {
+          account: decision.to,
+          from,
+          until: decision.limitedUntil,
+          at,
+          ...limitModel(store.histories(), from, at, model),
+        });
         const failed = await goOn(paseo, agentId);
         if (failed) log(`agent ${agentId} moved to Claude account ${decision.to} but could not be opened again and told to go on: ${failed.message}`);
         const continued = failed === null;
@@ -419,14 +516,19 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
   /** An agent archived: it no longer waits either. */
   function forget(agentId: string): void {
     untrack(agentId);
+    agentModels.delete(agentId);
     void store.setWaiting(agentId, null);
   }
 
   function status(): ClaudeStatus {
     const names = settings.accounts.map((a) => a.name);
     const histories = Object.fromEntries(names.map((n) => [n, [...store.history(n)]]));
+    const models = Object.fromEntries(
+      names.map((n) => [n, Object.fromEntries(Object.entries(store.modelChecks()[n] ?? {}).map(([m, list]) => [m, [...list]]))]),
+    );
     return {
       histories,
+      models,
       agents: [...agents].map(([id, r]) => ({ id, account: r.account, expected: expectedFor(id, r), projectName: r.projectName })),
       switches: [...store.switches()].reverse().slice(0, 20),
       waiting: Object.entries(store.waiting()).map(([agentId, w]) => ({ agentId, projectName: w.projectName, from: w.from, since: w.since })),
@@ -461,8 +563,9 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
   server.handle(claudeCheckRpc, async ({ account }, { paseo }) => {
     seen(paseo);
     await ready;
-    if (account) await check(account, 0);
-    else await Promise.all(settings.accounts.map((a) => check(a.name, 0)));
+    const names = account ? [account] : settings.accounts.map((a) => a.name);
+    const models = [null, ...modelsInUse()];
+    await Promise.all(names.flatMap((name) => models.map((model) => check(name, 0, model))));
     await resuming;
     return status();
   });
@@ -510,7 +613,7 @@ export function createClaudeAccounts(server: PluginServerContext, deps: ClaudeDe
       if (!entry) throw new Error(`Claude account ${account} is no longer listed`);
       if (!probeUrl(settings.gatewayUrl, account)) return { status: "error" as const, error: NO_GATEWAY };
       await check(account);
-      return usageReport(entry, settings.activeAccount === account, store.history(account), now());
+      return usageReport(entry, settings.activeAccount === account, store.history(account), now(), store.modelChecks());
     },
   });
 
