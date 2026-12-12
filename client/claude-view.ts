@@ -9,7 +9,8 @@ import {
 } from "../shared/claude-model";
 import type { ClaudeStatus, SwitchEvent } from "../shared/claude-rpc";
 import { accountLabel, gatewayUrlProblem, type ClaudeAccount, type ClaudeSettings } from "../shared/claude-settings";
-import { checkErrorShort, checkErrorText, clock, LIMIT_REACHED, NO_GATEWAY, NOT_CHECKED, tokenText } from "../shared/claude-texts";
+import { checkErrorShort, checkErrorText, LIMIT_REACHED, NO_GATEWAY, NOT_CHECKED, tokenText } from "../shared/claude-texts";
+import { clock } from "./clock";
 import type { Tone } from "./colors";
 
 /**
@@ -111,7 +112,7 @@ export function accountViews(settings: ClaudeSettings, status: ClaudeStatus | nu
     const notice = !gateway
       ? { text: NO_GATEWAY, tone: "warning" as const }
       : state.kind === "limited"
-        ? { text: `${LIMIT_REACHED(state.until, now)}.`, tone: "danger" as const }
+        ? { text: `${LIMIT_REACHED}, free again at ${clock(state.until, now)}.`, tone: "danger" as const }
         : state.kind === "error"
           ? { text: checkErrorText(state.error, state.status), tone: "danger" as const }
           : state.kind === "unknown"

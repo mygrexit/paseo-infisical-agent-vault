@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { inTime } from "../shared/claude-texts";
 import {
   accountAtOpen,
   accountState,
@@ -416,4 +419,22 @@ test("a stale check says nothing, except a limit that has not ended", () => {
   assert.equal(accountState([ok(NOW - 2 * HOUR, 0.3)], NOW).kind, "unknown");
   assert.deepEqual(accountState([ok(NOW - HOUR, 1)], NOW).kind, "limited");
   assert.equal(accountState([], NOW).kind, "unknown");
+});
+
+test("how long, in words: minutes, hours and minutes, days and hours", () => {
+  assert.equal(inTime(20_000), "in 1 min");
+  assert.equal(inTime(0), "in less than a minute");
+  assert.equal(inTime(2 * HOUR + 3 * MINUTE), "in 2 h 3 min");
+  assert.equal(inTime(2 * HOUR), "in 2 h");
+  assert.equal(inTime(DAY + 5 * HOUR + 10 * MINUTE), "in 1 day 5 h");
+  assert.equal(inTime(-MINUTE), "in less than a minute");
+});
+
+test("C9: no clock time is made on the daemon: server/ and shared/ never format one", () => {
+  const files = ["server", "shared"].flatMap((dir) =>
+    readdirSync(join(import.meta.dirname, "..", dir)).map((f) => join(import.meta.dirname, "..", dir, f)),
+  );
+  for (const file of files) {
+    assert.doesNotMatch(readFileSync(file, "utf8"), /toLocaleTimeString|getHours|getMinutes|hour12|hourCycle/, file);
+  }
 });

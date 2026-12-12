@@ -45,7 +45,7 @@ export function usageReport(
   const state = accountState(history, now);
   if (latest.kind === "error") {
     if (state.kind === "limited") {
-      return { status: "error", error: LIMIT_REACHED(state.until, now), retryAt: new Date(state.until).toISOString() };
+      return { status: "error", error: LIMIT_REACHED, retryAt: new Date(state.until).toISOString() };
     }
     return { status: "error", error: checkErrorText(latest.error, latest.status) };
   }
@@ -57,7 +57,7 @@ export function usageReport(
   const details: UsageDetail[] = [];
   if (state.kind === "limited") {
     for (const w of windows) if ((w.usedPct ?? 0) >= 100) w.tone = "danger";
-    details.push({ id: "limit", label: "Limit", value: LIMIT_REACHED(state.until, now), tone: "danger" });
+    details.push({ id: "limit", label: "Limit", value: LIMIT_REACHED, tone: "danger" });
   }
   const expiry = tokenExpiry(account.tokenCreated, now);
   if (expiry) {
