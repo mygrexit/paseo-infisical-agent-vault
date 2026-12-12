@@ -51,6 +51,9 @@ project role *Member*.
 | Advanced: client ID file, client secret file | Files you manage instead of the *Machine identity* form; `$CREDENTIALS_DIRECTORY` works |
 | Advanced: proxy CA file | The CA path **as agents see it**; empty fetches it from the proxy |
 
+The Claude accounts have a settings document of their own (`claude-accounts`), described in
+[Claude accounts](claude-accounts.md). The settings open on an *Overview* tab with the state of both parts.
+
 The settings document is plain JSON on the daemon and is sent to every connected client. It holds paths and
 choices, never a secret.
 
@@ -94,6 +97,9 @@ Paseo does not remove it when you uninstall the plugin.
   never sent back; the app shows only when they were stored. Paseo does not log the content of plugin calls.
 - `proxy-ca.pem` and `proxy-ca.json`: the CA fetched from the proxy and its fingerprint.
 - `untrusted.json`: the workspaces marked as untrusted (see [What a launch gets](#what-a-launch-gets)).
+- `claude-accounts.json`: the last usage checks of each Claude account (shares, reset times, error kinds), the
+  agents moved to another account and the switch log; no text and no token (see
+  [Claude accounts](claude-accounts.md#what-is-kept)).
 
 **Who can read the credentials.** The files belong to the daemon user. Every process of that user can read them,
 and that includes every agent Paseo starts as that user. So storing the credentials here only protects them from

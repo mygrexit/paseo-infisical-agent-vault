@@ -28,3 +28,12 @@ secret can do the same from anywhere Infisical accepts the login. Keep that reac
   running agents need a restart.
 - **Lockout.** Keep Universal Auth's lockout after failed logins switched on; the plugin stops retrying refused
   credentials for a minute so it does not trigger the lockout itself.
+
+## Claude accounts
+
+The plugin holds no Claude token: its usage checks carry `Authorization: Bearer placeholder`, and the gateway puts
+in the account's token. The checks go only to the gateway address in the settings, follow no redirect, and their
+answers are dropped unread except for the status and the limit headers. The plugin keeps shares, reset times,
+account names and the switch log, never a question, an answer or a token. `CLAUDE_GATEWAY_ACCOUNT` names an
+account, it grants nothing: whoever reaches the gateway reaches every account on it, and an agent can set the
+variable itself. Separate accounts at the gateway, not in the plugin.

@@ -22,4 +22,9 @@ unless you set a path.
 Per-project separation is a security boundary only when agents run isolated, such as in separate containers
 or as separate users. Otherwise agents can read each other's environment. Requires Paseo 0.18.2 or later.
 
+Optionally it also chooses the Claude account each agent uses, when agents reach Claude through a gateway
+that holds several accounts: it sets `CLAUDE_GATEWAY_ACCOUNT` at every open, shows each account's 5-hour and
+weekly limits on its own tab and in Paseo's usage list, recommends the account that lasts longest and, when
+switched on, moves an agent that stopped at its limit to another account. It holds no token.
+
 Community plugin, not affiliated with or endorsed by Infisical.

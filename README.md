@@ -30,12 +30,30 @@ proxy and access bundles that hold the services you want to hand out.
    `paseo plugin install mygrexit/infisical-agent-vault` on the daemon host.
 2. In Infisical, add a machine identity with Universal Auth to the Agent Vault project as **Member**, create a
    client secret and grant it the access bundles.
-3. In Paseo, open *Settings → Plugins → Agent Vault*, enter the Infisical URL, project ID and proxy URL, save,
+3. In Paseo, open *Settings → Plugins → Agent Vault* (the *Agent Vault* tab), enter the Infisical URL, project ID and proxy URL, save,
    then store the client ID and secret. The plugin tests the connection step by step.
 4. Under *Projects*, switch on bundles or single services per project. The next agent or terminal started in
    that project gets them.
 
 [Setup](https://github.com/mygrexit/paseo-infisical-agent-vault/blob/main/docs/setup.md) has every click in Infisical and Paseo and what to do when the connection test fails.
+
+## Claude accounts
+
+If your agents reach Claude through a gateway that holds several Claude accounts, the plugin can also choose
+the account each agent uses. On the *Claude accounts* tab you list the accounts, choose the active one (or one
+per project) and see how much of each account's 5-hour and weekly limit is used, checked every 10 minutes and
+also shown in Paseo's usage list. A failed check says what went wrong and what to do. The tab recommends the
+account that lasts longest; *Automatic switching* (off by default) moves an agent that stopped at its limit to
+that account and lets it go on. The plugin holds no token and keeps only shares, reset times and account names.
+
+[Claude accounts](https://github.com/mygrexit/paseo-infisical-agent-vault/blob/main/docs/claude-accounts.md) has
+what the gateway must provide, every error and its next step, and what is not reliable.
+
+![Settings, Overview tab: one tile each for sessions, Claude accounts and automatic switching](https://raw.githubusercontent.com/mygrexit/paseo-infisical-agent-vault/main/assets/screenshot-overview.png)
+
+![Settings, Claude accounts tab: each account with its 5-hour and weekly limit, one at its limit](https://raw.githubusercontent.com/mygrexit/paseo-infisical-agent-vault/main/assets/screenshot-claude.png)
+
+![Paseo's usage list with one card per Claude account](https://raw.githubusercontent.com/mygrexit/paseo-infisical-agent-vault/main/assets/screenshot-usage.png)
 
 ## Documentation
 
@@ -43,6 +61,8 @@ proxy and access bundles that hold the services you want to hand out.
 - [Security](https://github.com/mygrexit/paseo-infisical-agent-vault/blob/main/docs/security.md): when the per-project separation holds, and how to harden the host identity
 - [Reference](https://github.com/mygrexit/paseo-infisical-agent-vault/blob/main/docs/reference.md): what the plugin does, settings, the variables a launch gets, the files it
   keeps, sessions in Infisical
+- [Claude accounts](https://github.com/mygrexit/paseo-infisical-agent-vault/blob/main/docs/claude-accounts.md): the
+  gateway it needs, the usage checks, automatic switching and their limits
 - [Limits](https://github.com/mygrexit/paseo-infisical-agent-vault/blob/main/docs/limits.md)
 - [CHANGELOG](CHANGELOG.md) and [CONTRIBUTING](CONTRIBUTING.md)
 

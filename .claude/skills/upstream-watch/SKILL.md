@@ -35,9 +35,18 @@ Kept here; a run does not derive them anew.
 - **Paseo** (`@getpaseo/plugin`): the imports in `index.*`, `server/`, `shared/`, `client/`; in
   `server/plugin.ts` the hooks `agent.open.before`, `terminal.create.before`, `command.run.before` (return the
   request with a changed `env`), `workspace.create.after` (and its `untrusted` flag), `agent.close.after`,
-  `agent.archive.after`; `registerSettings`; `handle` with the RPCs of `shared/rpc.ts`;
-  `paseo.workspaces.ref(…).refresh/setMetadata`; `paseo.agents.ref(…).reload`; the stop and its time budget;
-  `PASEO_HOME` and the data folder (`server/data-dir.ts`); the client hooks and UI components. No `paseo` CLI.
+  `agent.archive.after`; `registerSettings` (also a second, host-scope document `claude-accounts`, and a
+  device-scope one on the client); `handle` with the RPCs of `shared/rpc.ts` and `shared/claude-rpc.ts`;
+  `paseo.workspaces.ref(…).refresh/setMetadata`; `paseo.agents.ref(…).reload/send`; the stop and its time
+  budget; `PASEO_HOME` and the data folder (`server/data-dir.ts`); the client hooks and UI components, several
+  `addSettingsScreen` shown as tabs and `openSettings(<id>)`. No `paseo` CLI.
+- **Paseo, Claude accounts** (`server/claude-accounts.ts`): `agent.turn.after` with `outcome.kind` `failed`
+  (the only sign of an agent at its limit); `server.notifications.send` with `key` and `open`;
+  `registerUsageSource` (global and session scope with the agent's `env`, `cacheTtlMs`, the report fields
+  `windows`, `runsOutAt`, `planLabel`, `details`, `observedAt`); the open hook seeing a reload as a new open.
+- **Claude gateway and Anthropic** (not watched by the script; check by hand when a check starts failing): the
+  `anthropic-ratelimit-unified-*` headers, `anthropic-beta: oauth-2025-04-20`, the model `claude-haiku-5-5`, and
+  the gateway contract in `docs/claude-accounts.md`.
 - **Infisical:** every call, field, limit and error code in `docs/infisical-api.md`; the universal-auth login and
   its rate limits; the variables a launch gets (`server/env.ts`).
 - **Proxy** (`Infisical/cli`): proxy credentials, the `X-Agent-Vault-*` headers, `session_invalid`, how fast a
