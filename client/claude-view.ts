@@ -9,7 +9,7 @@ import {
 } from "../shared/claude-model";
 import type { ClaudeStatus, SwitchEvent } from "../shared/claude-rpc";
 import { accountLabel, gatewayUrlProblem, type ClaudeAccount, type ClaudeSettings } from "../shared/claude-settings";
-import { checkErrorShort, checkErrorText, LIMIT_REACHED, NO_GATEWAY, NOT_CHECKED, tokenText } from "../shared/claude-texts";
+import { checkErrorShort, checkErrorText, GOES_ON_BY_ITSELF, LIMIT_REACHED, NO_GATEWAY, NOT_CHECKED, tokenText } from "../shared/claude-texts";
 import { clock } from "./clock";
 import type { Tone } from "./colors";
 
@@ -184,6 +184,14 @@ export function switchLine(settings: ClaudeSettings, event: SwitchEvent, now: nu
   return `${clock(event.at, now)}: ${agent} moved from ${from} to ${to} at the limit.${went}`;
 }
 
+export type WaitingAgent = ClaudeStatus["waiting"][number];
+
+/** A line about an agent that waits for an account with room. No text of the agent. */
+export function waitingLine(settings: ClaudeSettings, waiting: WaitingAgent, now: number): string {
+  const agent = waiting.projectName ? `An agent in ${waiting.projectName}` : `Agent ${waiting.agentId.slice(0, 8)}`;
+  return `${agent} has waited since ${clock(waiting.since, now)}, when ${accountLabel(settings, waiting.from)} was at its limit and every other account too. It ${GOES_ON_BY_ITSELF}`;
+}
+
 export interface OverviewTileView {
   id: "vault" | "claude" | "switching";
   title: string;
@@ -217,7 +225,18 @@ export function claudeTiles(settings: ClaudeSettings, status: ClaudeStatus | nul
     }
   }
   const last = status?.switches.at(-1);
-  const switching: OverviewTileView = settings.autoSwitch
+  const waiting = status?.waiting.length ?? 0;
+  const switching: OverviewTileView = waiting > 0
+    ? {
+        id: "switching",
+        title: "Automatic switching",
+        line: waiting === 1
+          ? `1 agent waits for an account with room. It ${GOES_ON_BY_ITSELF}`
+          : `${waiting} agents wait for an account with room. Each ${GOES_ON_BY_ITSELF}`,
+        tone: "pending",
+        pill: "Waiting",
+      }
+    : settings.autoSwitch
     ? {
         id: "switching",
         title: "Automatic switching",

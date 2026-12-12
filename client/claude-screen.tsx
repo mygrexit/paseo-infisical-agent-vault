@@ -26,7 +26,7 @@ import {
   type ClaudeAccount,
   type ClaudeSettings,
 } from "../shared/claude-settings";
-import { accountOptions, accountViews, recommendationView, switchLine, type AccountView } from "./claude-view";
+import { accountOptions, accountViews, recommendationView, switchLine, waitingLine, type AccountView } from "./claude-view";
 import { CLAUDE_STATUS_KEY } from "./keys";
 import { useSettingsUpdater } from "./settings-store";
 import { AttentionCard, LearnMore, Meter, Notice, Prose, StatusPill } from "./visuals";
@@ -385,13 +385,18 @@ function Switching({ values, save, theme, status, now }: Shared & { status: Clau
             lines={[
               "When an agent stops because its account is at the limit, the plugin moves it to the account that lasts longest, opens it again and tells it to go on. The conversation stays; the first answer after the move takes a little longer.",
               "An agent that opens while its account is at the limit gets the account that lasts longest instead.",
-              "Each agent is moved at most once in 30 minutes. When every account is at its limit, nothing moves, and you get a notice with the time the first one is free.",
+              "Each agent is moved at most once in 30 minutes. When every account is at its limit, nothing moves, and you get a notice saying when the first one is free. The agent waits and goes on by itself once an account has room; writing to it or archiving it ends the wait.",
               "Accounts with Can be chosen automatically off are never chosen. Every move is listed here and sent as a notification.",
             ]}
             theme={theme}
           />
         </LearnMore>
       </SettingsCard>
+      {(status?.waiting.length ?? 0) > 0 ? (
+        <SettingsCard>
+          <Prose title="Waiting for an account with room" lines={status!.waiting.map((w) => waitingLine(values, w, now))} theme={theme} />
+        </SettingsCard>
+      ) : null}
       {recent.length > 0 ? (
         <SettingsCard>
           <Prose title="Recent switches" lines={recent.map((event) => switchLine(values, event, now))} theme={theme} />
