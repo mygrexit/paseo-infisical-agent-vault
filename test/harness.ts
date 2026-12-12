@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { settingsSchema, type Settings } from "../shared/settings";
+import { claudeSettingsSchema, type ClaudeSettings } from "../shared/claude-settings";
 import { CLIENT_ID, CLIENT_SECRET, PROJECT_ID } from "./mock-infisical";
 
 type Handler = (payload: any, context: any) => Promise<any>;
@@ -30,7 +31,7 @@ export interface FakeWorkspace {
 }
 
 /** A stand-in for Paseo's plugin server context and SDK, enough to drive the plugin. */
-export function createHarness(initial: Partial<Settings>) {
+export function createHarness(initial: Partial<Settings>, claudeInitial: Partial<ClaudeSettings> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "av-test-"));
   writeFileSync(join(dir, "client-id"), CLIENT_ID + "\n", { mode: 0o600 });
   writeFileSync(join(dir, "client-secret"), CLIENT_SECRET + "\n", { mode: 0o600 });
@@ -52,6 +53,15 @@ export function createHarness(initial: Partial<Settings>) {
     revision: String(revision),
   };
 
+  const claudeListeners = new Set<(state: any) => void>();
+  let claudeRevision = 1;
+  let claudeState: any = { status: "ready", values: claudeSettingsSchema.parse(claudeInitial), revision: "1" };
+  const notifications: Array<{ title: string; body: string; key?: string; open?: unknown }> = [];
+  const sent: Array<{ id: string; text: string }> = [];
+  /** Agents whose reload or send fails. */
+  const failingAgents = new Set<string>();
+  let usageSource: any = null;
+
   const workspaces = new Map<string, FakeWorkspace>();
   const reloaded: string[] = [];
   const metadataWrites: Array<{ id: string; patch: Record<string, unknown> }> = [];
@@ -72,21 +82,44 @@ export function createHarness(initial: Partial<Settings>) {
     agents: {
       ref: (id: string) => ({
         reload: async () => {
+          if (failingAgents.has(id)) throw new Error(`agent ${id} could not be reloaded`);
           reloaded.push(id);
           return null;
+        },
+        send: async (text: string) => {
+          if (failingAgents.has(id)) throw new Error(`agent ${id} did not take the message`);
+          sent.push({ id, text });
         },
       }),
     },
   };
 
   const server = {
-    registerSettings: () => ({
-      read: async () => state,
-      subscribe: (listener: (s: any) => void) => {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
+    registerSettings: (definition: { id: string }) =>
+      definition.id === "claude-accounts"
+        ? {
+            read: async () => claudeState,
+            subscribe: (listener: (s: any) => void) => {
+              claudeListeners.add(listener);
+              return () => claudeListeners.delete(listener);
+            },
+          }
+        : {
+            read: async () => state,
+            subscribe: (listener: (s: any) => void) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+          },
+    notifications: {
+      send: async (input: { title: string; body: string; key?: string; open?: unknown }) => {
+        notifications.push(input);
+        return { status: "sent", notificationId: String(notifications.length) };
       },
-    }),
+    },
+    registerUsageSource: (source: any) => {
+      usageSource = source;
+    },
     addHook: (name: string, handler: Handler) => {
       const list = hooks.get(name) ?? [];
       list.push(handler);
@@ -107,7 +140,21 @@ export function createHarness(initial: Partial<Settings>) {
     paseo,
     workspaces,
     reloaded,
+    sent,
+    failingAgents,
+    notifications,
+    usageSource: () => usageSource,
     metadataWrites,
+    claudeSettings: () => claudeState.values as ClaudeSettings,
+    setClaudeSettings(patch: Partial<ClaudeSettings>) {
+      claudeRevision++;
+      claudeState = {
+        status: "ready",
+        values: claudeSettingsSchema.parse({ ...claudeState.values, ...patch }),
+        revision: String(claudeRevision),
+      };
+      for (const l of claudeListeners) l(claudeState);
+    },
     settings: () => state.values as Settings,
     setSettings(patch: Partial<Settings>) {
       revision++;
