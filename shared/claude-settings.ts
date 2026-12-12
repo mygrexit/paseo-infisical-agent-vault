@@ -9,8 +9,8 @@ import { z } from "zod";
  */
 
 /** An account's name as the gateway knows it; also the value of `ACCOUNT_ENV`. */
-export const ACCOUNT_NAME = /^[a-z0-9-]{1,32}$/;
-export const accountNameSchema = z.string().regex(ACCOUNT_NAME, "Lowercase letters, digits and hyphens, at most 32");
+export const ACCOUNT_NAME = /^[a-z0-9]{1,32}$/;
+export const accountNameSchema = z.string().regex(ACCOUNT_NAME, "Lowercase letters and digits, at most 32");
 
 /** The environment variable the plugin sets for the agent start; your launcher maps it to a gateway route. */
 export const ACCOUNT_ENV = "CLAUDE_GATEWAY_ACCOUNT";

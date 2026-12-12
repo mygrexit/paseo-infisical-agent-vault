@@ -42,8 +42,8 @@ The plugin assumes this of the gateway; nothing of it is configured in the plugi
 - **A launcher** that reads `CLAUDE_GATEWAY_ACCOUNT` at every agent start, also when Paseo opens an agent again,
   and sends that agent's Claude requests through the account's route. Without the variable it does what it did
   before.
-- **Account names** are lowercase letters, digits and hyphens, at most 32 (`^[a-z0-9-]{1,32}$`). The plugin only
-  ever sets names of its list, and its list only takes names of that form.
+- **Account names** are lowercase letters and digits, at most 32 (`^[a-z0-9]{1,32}$`), as the gateway and the
+  launcher take them. The plugin only ever sets names of its list, and its list only takes names of that form.
 
 ## The check
 

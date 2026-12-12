@@ -229,9 +229,10 @@ test("the gateway address: {account} once in the path, nothing else is ever call
 
 test("C3: only names of the pattern go into the settings, the address and the variable", () => {
   fc.assert(
-    fc.property(fc.string({ maxLength: 40 }), (name) => {
+    fc.property(fc.oneof(fc.string({ maxLength: 40 }), fc.stringMatching(/^[a-z0-9-]{1,34}$/)), (name) => {
       const parsed = claudeSettingsSchema.safeParse({ accounts: [{ name }], activeAccount: name });
-      const valid = /^[a-z0-9-]{1,32}$/.test(name);
+      // The gateway and the launcher take lowercase letters and digits only.
+      const valid = /^[a-z0-9]{1,32}$/.test(name);
       assert.equal(parsed.success, valid);
       const url = probeUrl("https://gateway.example/a/{account}", name);
       assert.equal(url !== null, valid);
