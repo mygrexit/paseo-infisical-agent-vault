@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0
+
+- Claude accounts: choose the Claude account each agent uses (active account, or one per project) through
+  `CLAUDE_GATEWAY_ACCOUNT`, for agents that reach Claude through a gateway holding several accounts
+- Each account's 5-hour and weekly limits, checked every 10 minutes, on the new *Claude accounts* tab and in
+  Paseo's usage list, with the pace, the token's end and a clear next step when a check fails
+- A recommendation of the account that lasts longest, and optional automatic switching of agents that stopped
+  at their account's limit, with a notification and a log of every switch
+- The settings open on an *Overview* tab; the Agent Vault settings moved to their own tab
+- Status pills carry an icon as well as a colour
+
 ## 1.1.1
 
 - A fetched proxy CA is handed to launches only once its record is written, and a stop waits for writes under
