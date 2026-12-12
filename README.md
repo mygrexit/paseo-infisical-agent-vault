@@ -44,7 +44,7 @@ the account each agent uses. On the *Claude accounts* tab you list the accounts,
 per project) and see how much of each account's 5-hour and weekly limit is used, checked every 10 minutes and
 also shown in Paseo's usage list. A failed check says what went wrong and what to do. The tab recommends the
 account that lasts longest; *Automatic switching* (off by default) moves an agent that stopped at its limit to
-that account and lets it go on. The plugin holds no token and keeps only shares, reset times and account names.
+that account and lets it go on, and when every account is full, lets it go on once one has room again. The plugin holds no token and keeps only shares, reset times and account names.
 
 [Claude accounts](https://github.com/mygrexit/paseo-infisical-agent-vault/blob/main/docs/claude-accounts.md) has
 what the gateway must provide, every error and its next step, and what is not reliable.
