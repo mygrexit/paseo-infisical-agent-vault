@@ -10,12 +10,19 @@ export const CHECK_EVERY = `${CHECK_EVERY_MS / MINUTE} minutes`;
  * The words to use and to avoid are in docs/claude-accounts.md ("Words").
  */
 
-/** A clock time in the reader's zone, such as "17:40", with the weekday when it is not today. */
-export function clock(at: number, now: number): string {
-  const date = new Date(at);
-  const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  const sameDay = new Date(now).toDateString() === date.toDateString();
-  return sameDay ? time : `${date.toLocaleDateString("en-GB", { weekday: "short" })} ${time}`;
+/**
+ * How long until something, such as "in 2 h 5 min". Texts made on the daemon say how long, never
+ * at what time: the daemon's time zone is not the reader's. Clock times are written in the app
+ * (`client/clock.ts`).
+ */
+export function inTime(ms: number): string {
+  const minutes = Math.max(0, Math.ceil(ms / MINUTE));
+  if (minutes < 1) return "in less than a minute";
+  const days = Math.floor(minutes / (24 * 60));
+  const hours = Math.floor((minutes % (24 * 60)) / 60);
+  const rest = minutes % 60;
+  if (days > 0) return `in ${days} ${days === 1 ? "day" : "days"}${hours ? ` ${hours} h` : ""}`;
+  return `in ${hours ? `${hours} h ` : ""}${rest ? `${rest} min` : ""}`.trimEnd();
 }
 
 /** A day such as "2 Nov 2027". */
@@ -73,7 +80,8 @@ export function checkErrorShort(error: CheckError): string {
   }
 }
 
-export const LIMIT_REACHED = (until: number, now: number) => `Limit reached, free again at ${clock(until, now)}`;
+/** A limit reached, without when it ends: the usage card shows the reset beside it, in the reader's time. */
+export const LIMIT_REACHED = "Limit reached";
 
 export const NOT_CHECKED = `Not checked yet. The plugin checks every account every ${CHECK_EVERY}.`;
 
@@ -87,22 +95,34 @@ export function tokenText(expiresAt: number, daysLeft: number, now: number): str
 /** The message an agent gets after it was moved to another account, so it goes on where it stopped. */
 export const CONTINUE_PROMPT = "Continue.";
 
+/** What an agent left waiting at the limit does, for the notification and the tab alike. */
+export const GOES_ON_BY_ITSELF = "goes on by itself once an account has room.";
+
+/** Notifications, made on the daemon: they say how long, not at what time (see `inTime`). */
 export const notifications = {
   switched: (from: string, to: string, until: number, now: number) => ({
     title: `Agent moved to Claude account ${to}`,
-    body: `${from} is at its limit until ${clock(until, now)}. The agent goes on with ${to}.`,
+    body: `${from} is at its limit, free again ${inTime(until - now)}. The agent goes on with ${to}.`,
   }),
   allFull: (from: string, firstFree: { name: string; at: number } | null, now: number) => ({
     title: "All Claude accounts are at their limit",
     body: firstFree
-      ? `${from} is at its limit. ${firstFree.name} is free first, at ${clock(firstFree.at, now)}.`
-      : `${from} is at its limit, and no other account can be chosen.`,
+      ? `${from} is at its limit. ${firstFree.name} is free first, ${inTime(firstFree.at - now)}. The agent ${GOES_ON_BY_ITSELF}`
+      : `${from} is at its limit, and no other account can be chosen. The agent ${GOES_ON_BY_ITSELF}`,
   }),
   hint: (from: string, until: number, other: string | null, now: number) => ({
     title: `Claude account ${from} is at its limit`,
     body: other
-      ? `Free again at ${clock(until, now)}. ${other} has room: choose it under Settings, Claude accounts.`
-      : `Free again at ${clock(until, now)}. No other account has room right now.`,
+      ? `Free again ${inTime(until - now)}. ${other} has room: choose it under Settings, Claude accounts.`
+      : `Free again ${inTime(until - now)}. No other account has room right now.`,
+  }),
+  resumed: (account: string) => ({
+    title: `Agent goes on with Claude account ${account}`,
+    body: `${account} has room again, so the agent was opened again and told to go on.`,
+  }),
+  resumeFailed: (account: string) => ({
+    title: `Agent could not go on with Claude account ${account}`,
+    body: `${account} has room again, but the agent could not be opened again: open it and send a message.`,
   }),
   openWarning: (account: string, error: CheckError) => ({
     title: `Claude account ${account}: ${checkErrorShort(error)}`,

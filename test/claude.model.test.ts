@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { inTime } from "../shared/claude-texts";
 import {
   accountAtOpen,
   accountState,
@@ -9,6 +12,7 @@ import {
   decideSwitch,
   HOUR,
   limitedUntil,
+  limitEnded,
   MINUTE,
   recommend,
   runsOutAt,
@@ -172,6 +176,23 @@ test("the limit: a full window until its reset, a refusal until the earliest res
   assert.equal(limitedUntil({ at: NOW, kind: "error", error: "timeout", status: null, retryAt: null }, NOW), null);
 });
 
+test("C8: a refusal ends with the reset that was ahead at the check, not with a later one", () => {
+  // Refused with the 5-hour window full: after its reset the week's reset does not keep it limited.
+  assert.equal(limitedUntil(ok(NOW, 1, 0.5, true), NOW + 3 * HOUR), null);
+  assert.equal(limitedUntil(ok(NOW, 0.4, 0.5, true), NOW + 3 * HOUR), null, "refused without a full window: the earliest reset ahead at the check");
+  assert.equal(limitedUntil(ok(NOW, 0.4, 1, true), NOW + 3 * HOUR), NOW + 3 * DAY, "a full week stays full until its reset");
+});
+
+test("C8: a limit that ended since the last check is no longer known: the account counts as unchecked until checked again", () => {
+  assert.equal(limitEnded([ok(NOW, 1)], NOW + HOUR), false, "still limited");
+  assert.equal(limitEnded([ok(NOW, 1)], NOW + 2 * HOUR + MINUTE), true, "the reset passed");
+  assert.equal(limitEnded([ok(NOW, 0.5)], NOW + 3 * HOUR), false, "was not limited");
+  assert.equal(limitEnded([], NOW), false);
+  assert.equal(accountState([ok(NOW, 1)], NOW + 2 * HOUR + MINUTE).kind, "unknown");
+  // A check made after the reset it names is no stale one: checking again would only repeat it.
+  assert.equal(limitEnded([ok(NOW + 3 * HOUR, 1)], NOW + 3 * HOUR), false);
+});
+
 test("the pace: a window that rises runs out before its reset; a flat one lasts", () => {
   const rising = [ok(NOW - 40 * MINUTE, 0.2), ok(NOW - 20 * MINUTE, 0.3), ok(NOW, 0.4)];
   // 0.2 per 40 minutes: the remaining 0.6 last 120 minutes, which is the reset itself, so it lasts.
@@ -229,9 +250,10 @@ test("the gateway address: {account} once in the path, nothing else is ever call
 
 test("C3: only names of the pattern go into the settings, the address and the variable", () => {
   fc.assert(
-    fc.property(fc.string({ maxLength: 40 }), (name) => {
+    fc.property(fc.oneof(fc.string({ maxLength: 40 }), fc.stringMatching(/^[a-z0-9-]{1,34}$/)), (name) => {
       const parsed = claudeSettingsSchema.safeParse({ accounts: [{ name }], activeAccount: name });
-      const valid = /^[a-z0-9-]{1,32}$/.test(name);
+      // The gateway and the launcher take lowercase letters and digits only.
+      const valid = /^[a-z0-9]{1,32}$/.test(name);
       assert.equal(parsed.success, valid);
       const url = probeUrl("https://gateway.example/a/{account}", name);
       assert.equal(url !== null, valid);
@@ -381,8 +403,38 @@ test("opening: the agent's switched account while the one it left is full; with 
   assert.deepEqual(accountAtOpen({ ...base, chosen: null, autoSwitch: true }), { account: null, newOverride: null });
 });
 
+test("opening: a switched account that is full itself is passed over too, with switching on", () => {
+  const accounts = [account("a"), account("b"), account("c")];
+  const histories = { a: [ok(NOW, 1)], b: [ok(NOW, 1, 0.9)], c: [ok(NOW, 0.1)] };
+  const override = { account: "b", from: "a", until: NOW + 2 * HOUR, at: NOW - HOUR };
+  const base = { chosen: "a", override, accounts, histories, now: NOW };
+  assert.deepEqual(accountAtOpen({ ...base, autoSwitch: true }), {
+    account: "c",
+    newOverride: { account: "c", from: "b", until: NOW + 2 * HOUR, at: NOW },
+  });
+  assert.deepEqual(accountAtOpen({ ...base, autoSwitch: false }), { account: "b", newOverride: null }, "off: no choice made");
+});
+
 test("a stale check says nothing, except a limit that has not ended", () => {
   assert.equal(accountState([ok(NOW - 2 * HOUR, 0.3)], NOW).kind, "unknown");
   assert.deepEqual(accountState([ok(NOW - HOUR, 1)], NOW).kind, "limited");
   assert.equal(accountState([], NOW).kind, "unknown");
+});
+
+test("how long, in words: minutes, hours and minutes, days and hours", () => {
+  assert.equal(inTime(20_000), "in 1 min");
+  assert.equal(inTime(0), "in less than a minute");
+  assert.equal(inTime(2 * HOUR + 3 * MINUTE), "in 2 h 3 min");
+  assert.equal(inTime(2 * HOUR), "in 2 h");
+  assert.equal(inTime(DAY + 5 * HOUR + 10 * MINUTE), "in 1 day 5 h");
+  assert.equal(inTime(-MINUTE), "in less than a minute");
+});
+
+test("C9: no clock time is made on the daemon: server/ and shared/ never format one", () => {
+  const files = ["server", "shared"].flatMap((dir) =>
+    readdirSync(join(import.meta.dirname, "..", dir)).map((f) => join(import.meta.dirname, "..", dir, f)),
+  );
+  for (const file of files) {
+    assert.doesNotMatch(readFileSync(file, "utf8"), /toLocaleTimeString|getHours|getMinutes|hour12|hourCycle/, file);
+  }
 });

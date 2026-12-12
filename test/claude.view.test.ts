@@ -1,7 +1,7 @@
 // What the Claude accounts tab and the overview show (client/claude-view.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accountViews, claudeTiles, recommendationView, switchLine } from "../client/claude-view";
+import { accountViews, claudeTiles, recommendationView, switchLine, waitingLine } from "../client/claude-view";
 import { HOUR, MINUTE, type Reading } from "../shared/claude-model";
 import type { ClaudeStatus } from "../shared/claude-rpc";
 import { claudeSettingsSchema, type ClaudeSettings } from "../shared/claude-settings";
@@ -28,7 +28,7 @@ const ok = (fiveHour: number, week: number, at = NOW - MINUTE): Reading => ({
 });
 
 function status(histories: ClaudeStatus["histories"], patch: Partial<ClaudeStatus> = {}): ClaudeStatus {
-  return { histories, agents: [], switches: [], checking: false, now: NOW, ...patch };
+  return { histories, agents: [], switches: [], waiting: [], checking: false, now: NOW, ...patch };
 }
 
 test("an account with room: its two limits as meters, the display name with the name under it, Active", () => {
@@ -154,3 +154,13 @@ test("the overview: no accounts is one muted tile; a problem shows first; switch
   const calm = claudeTiles(settings(), status({ work: [ok(0.1, 0.1)], private: [ok(0.2, 0.2)] }), NOW);
   assert.deepEqual(calm.map((t) => t.pill), ["Working", "Off"]);
 });
+
+test("waiting agents: each one's line, and the overview says how many wait", () => {
+  const waiting = [{ agentId: "agent-1234567890", projectName: "Demo", from: "work", since: NOW - HOUR }];
+  assert.match(waitingLine(settings(), waiting[0]!, NOW), /An agent in Demo has waited since .+, when Work was at its limit and every other account too\. It goes on by itself once an account has room\./);
+  const tiles = claudeTiles(settings({ autoSwitch: true }), status({ work: [ok(0.1, 0.1)], private: [ok(0.2, 0.2)] }, { waiting }), NOW);
+  const switching = tiles.find((t) => t.id === "switching")!;
+  assert.equal(switching.pill, "Waiting");
+  assert.match(switching.line, /^1 agent waits for an account with room\./);
+});
+

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { HISTORY_LENGTH, type Override, type Reading } from "../shared/claude-model";
+import { HISTORY_LENGTH, type Override, type Reading, type Waiting } from "../shared/claude-model";
 import { accountNameSchema } from "../shared/claude-settings";
 import { readingSchema, switchEventSchema, type SwitchEvent } from "../shared/claude-rpc";
 import { ensurePrivateDir, writeFileAtomic } from "./data-dir";
@@ -30,13 +30,31 @@ const recordSchema = z
 type Record_ = z.output<typeof recordSchema>;
 
 /**
+ * The agents waiting for an account with room, in a file of their own (`claude-waiting.json`), so
+ * an earlier plugin version still reads `claude-accounts.json` after going back.
+ */
+const waitingSchema = z.record(
+  z.string().max(128),
+  z
+    .object({
+      projectId: z.string().max(128).nullable(),
+      projectName: z.string().max(200).nullable(),
+      from: name,
+      since: z.number(),
+    })
+    .strict(),
+);
+
+/**
  * `claude-accounts.json` in the plugin's data folder. A record that cannot be read is set aside
  * (the log says why): it holds no decision about access, only checks that the next round makes
  * again, and switches the page shows. Writes run one after another.
  */
 export class ClaudeStore {
   readonly path: string;
+  readonly waitingPath: string;
   private record: Record_ = { version: 1, readings: {}, overrides: {}, switches: [] };
+  private waitingAgents: Record<string, Waiting> = {};
   private chain: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -44,15 +62,20 @@ export class ClaudeStore {
     private readonly log: (message: string) => void,
   ) {
     this.path = join(dir, "claude-accounts.json");
+    this.waitingPath = join(dir, "claude-waiting.json");
   }
 
   async load(): Promise<void> {
+    this.record = (await this.read(this.path, recordSchema, "earlier Claude account checks")) ?? this.record;
+    this.waitingAgents = (await this.read(this.waitingPath, waitingSchema, "agents waiting for a Claude account")) ?? {};
+  }
+
+  private async read<T>(path: string, schema: z.ZodType<T>, what: string): Promise<T | null> {
     try {
-      this.record = recordSchema.parse(JSON.parse(await readFile(this.path, "utf8")));
+      return schema.parse(JSON.parse(await readFile(path, "utf8")));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        this.log(`could not read ${this.path}; starting without earlier Claude account checks`);
-      }
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.log(`could not read ${path}; starting without ${what}`);
+      return null;
     }
   }
 
@@ -108,17 +131,35 @@ export class ClaudeStore {
     return this.save();
   }
 
+  waiting(): Readonly<Record<string, Waiting>> {
+    return this.waitingAgents;
+  }
+
+  setWaiting(agentId: string, waiting: Waiting | null): Promise<void> {
+    const next = { ...this.waitingAgents };
+    if (waiting) next[agentId] = waiting;
+    else if (!(agentId in next)) return Promise.resolve();
+    else delete next[agentId];
+    this.waitingAgents = next;
+    return this.write(this.waitingPath, () => this.waitingAgents);
+  }
+
   /** Resolves once every write handed in so far has ended. */
   async idle(): Promise<void> {
     await this.chain;
   }
 
   private save(): Promise<void> {
+    return this.write(this.path, () => this.record);
+  }
+
+  /** Writes `content()` as it is when the write's turn comes; writes run one after another. */
+  private write(path: string, content: () => unknown): Promise<void> {
     const next = this.chain.then(async () => {
       await ensurePrivateDir(this.dir);
-      await writeFileAtomic(this.path, JSON.stringify(this.record) + "\n", 0o600);
+      await writeFileAtomic(path, JSON.stringify(content()) + "\n", 0o600);
     });
-    this.chain = next.catch((error: Error) => this.log(`could not write ${this.path}: ${error.message}`));
+    this.chain = next.catch((error: Error) => this.log(`could not write ${path}: ${error.message}`));
     return this.chain as Promise<void>;
   }
 }

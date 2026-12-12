@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.0
+
+- An agent left waiting because every Claude account was at its limit goes on by itself once an account has
+  room, also after a restart, while automatic switching is on; writing to it or archiving it ends the wait, and
+  a notification tells when it could not be opened again. The tab lists waiting agents
+- A full account is checked again 30 seconds after its reset, and an account whose limit ended since its last
+  check is checked before an agent opens on it, so a start right after a reset gets it
+- A refusal ends with the reset that was ahead when it was found, no longer with a later one
+- Notifications and Paseo's usage cards say how long until an account is free, never a clock time in the
+  daemon's time zone
+- Account names are lowercase letters and digits only, as the gateway takes them
+
 ## 1.2.0
 
 - Claude accounts: choose the Claude account each agent uses (active account, or one per project) through

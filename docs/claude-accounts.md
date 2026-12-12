@@ -42,8 +42,8 @@ The plugin assumes this of the gateway; nothing of it is configured in the plugi
 - **A launcher** that reads `CLAUDE_GATEWAY_ACCOUNT` at every agent start, also when Paseo opens an agent again,
   and sends that agent's Claude requests through the account's route. Without the variable it does what it did
   before.
-- **Account names** are lowercase letters, digits and hyphens, at most 32 (`^[a-z0-9-]{1,32}$`). The plugin only
-  ever sets names of its list, and its list only takes names of that form.
+- **Account names** are lowercase letters and digits, at most 32 (`^[a-z0-9]{1,32}$`), as the gateway and the
+  launcher take them. The plugin only ever sets names of its list, and its list only takes names of that form.
 
 ## The check
 
@@ -57,6 +57,12 @@ The answer's text is never read; the plugin drops it unread.
 
 The checks run one account after the other, every 10 minutes while *Check the usage every 10 minutes* is on and
 a gateway address is set, and once at start. *Check* on an account's card or under *Advanced* checks at once.
+
+An account at its limit is also checked once 30 seconds after the reset its last check named, so it is known to
+have room again right then and not only at the next round (while the timed checks are on, or while an agent waits
+for an account). A check whose limit has ended since says nothing any more: its numbers are from before the
+reset. Until the account is checked again it counts as not checked, and an agent that opens on it waits for a
+fresh check first, 5 seconds at most. There is no shorter fixed interval: every check is a real request.
 Paseo's usage list shows what the last check found, and checks an account itself only when that check is
 older than 10 minutes, so opening the list now and then adds no checks while the timer runs.
 
@@ -68,7 +74,7 @@ older than 10 minutes, so opening the list now and then adds no checks while the
 | `x-agent-vault-error: session_invalid` | This account's Agent Vault session is no longer valid |
 | `x-agent-vault-error: host_not_allowed` | The Claude service is missing from this account's access bundle |
 | 401 from Anthropic | Claude no longer accepts this account's token: run `claude setup-token` |
-| 429, or `status: rejected` | At its limit, free again at the reset (or after `retry-after`) |
+| 429, or `status: rejected` | At its limit until the reset that was ahead at the check (or until `retry-after`) |
 | Any other status, also a 404 or 502 with a header of the proxy (`x-agent-vault-*`) | Claude or the gateway answered with an error, with the status; the plugin does not guess further |
 
 ## Automatic switching
@@ -83,19 +89,32 @@ automatically* off is never chosen, neither recommended nor switched to.
   it `Continue.`. The conversation stays.
 - **Once per limit event:** an agent is moved at most once in 30 minutes. It keeps the new account until the one
   it left is free again; after that it gets its usual account at its next open.
-- **All accounts full:** nothing moves. A notification says which account is free first, and when.
+- **All accounts full:** nothing moves. A notification says which account is free first, and how long until
+  then. The agent **waits**: as soon as a check shows that the account it would get at its next open has room
+  (mostly the check just after a reset), the plugin opens it again and sends `Continue.`, and a notification
+  says so; when the agent cannot be opened again, a notification says to open it and send a message. Waiting
+  agents are kept in a file, so a restart of the plugin or the daemon does not lose them; after a restart they
+  go on once Paseo has called the plugin for anything (an agent, a terminal, a command, the tab), as timers get
+  no access to the agents. Writing to the agent (any new turn, also while the plugin still checks after the
+  failed one) or archiving it ends the wait. The tab lists the waiting agents under *Automatic switching*.
 - **Every switch is visible:** as a notification that opens the agent, and in *Recent switches* on the tab (the
   last 100 are kept): when, which agent and project, from which account to which, and whether the agent could be
   told to go on. No text of the agent is kept.
-- **Off:** at the limit a notification says when the account is free again and which other account has room.
+- **Off:** at the limit a notification says how long until the account is free again and which other account
+  has room. The agent does not wait to go on by itself. Agents that wait already stay on the list and go on
+  once switching is on again.
+- **Times:** notifications and Paseo's usage cards are made on the daemon, whose time zone need not be yours, so
+  they say how long (*in 2 h 5 min*) and never a clock time; the usage card's reset times and the tab are written
+  in the app, in your time.
 
 ## What is kept
 
 `claude-accounts.json` in the plugin's folder (see [Reference](reference.md#files-the-plugin-keeps)): per account
 the last 48 checks (time, shares, resets, or the kind of error and the status), the agents moved automatically
-until their account is free, and the switch log. Never a question, an answer, a request ID or a token. The
-settings document `claude-accounts` holds the list, the gateway address and the choices; it is plain JSON sent
-to every client.
+until their account is free, and the switch log; `claude-waiting.json` the agents waiting for an account with
+room (agent ID, project, the account they stopped on, since when). Never a question, an answer, a request ID or
+a token. The settings document `claude-accounts` holds the list, the gateway address and the choices; it is
+plain JSON sent to every client.
 
 ## What is not reliable
 
@@ -114,9 +133,17 @@ to every client.
 
 ## Going back to an earlier version
 
-The accounts live in their own settings document and their own file, so an earlier version of the plugin
-neither reads nor rewrites them, and the Agent Vault settings are unchanged. After going back, agents get no
-`CLAUDE_GATEWAY_ACCOUNT` and use whatever your launcher does without it.
+The accounts live in their own settings document and their own files, so a version before 1.2.0 neither reads
+nor rewrites them, and the Agent Vault settings are unchanged. After going back that far, agents get no
+`CLAUDE_GATEWAY_ACCOUNT` and use whatever your launcher does without it. Going back to 1.2.0 keeps the accounts
+and their checks; it does not read `claude-waiting.json`, so agents waiting then stay until someone writes to
+them. 1.2.0 leaves that file as it is: going up again later, the agents still in it go on once an account has
+room, also those written to or archived meanwhile (an archived one gets the notification that it could not go
+on). Delete the file before going up again if they should not.
+
+Since 1.3.0 account names hold no hyphen, as the gateway takes none. A list saved with such a name no longer
+passes the settings check, and the plugin sets no account until it is fixed: restoring the defaults on the tab
+empties the list and the gateway address, which are then set again with the names the gateway knows.
 
 ## Words
 

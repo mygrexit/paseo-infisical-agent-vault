@@ -40,8 +40,10 @@ Kept here; a run does not derive them anew.
   `paseo.workspaces.ref(…).refresh/setMetadata`; `paseo.agents.ref(…).reload/send`; the stop and its time
   budget; `PASEO_HOME` and the data folder (`server/data-dir.ts`); the client hooks and UI components, several
   `addSettingsScreen` shown as tabs and `openSettings(<id>)`. No `paseo` CLI.
-- **Paseo, Claude accounts** (`server/claude-accounts.ts`): `agent.turn.after` with `outcome.kind` `failed`
-  (the only sign of an agent at its limit); `server.notifications.send` with `key` and `open`;
+- **Paseo, Claude accounts** (`server/claude-accounts.ts`): `agent.turn.before` (any new turn ends an agent's
+  wait for an account); the Paseo handle of every hook and call, kept for timers (`server/plugin.ts` hands it in
+  from each hook); `agent.turn.after` with `outcome.kind` `failed` (the only sign of an agent at its limit);
+  `server.notifications.send` with `key` and `open`;
   `registerUsageSource` (global and session scope with the agent's `env`, `cacheTtlMs`, the report fields
   `windows`, `runsOutAt`, `planLabel`, `details`, `observedAt`); the open hook seeing a reload as a new open.
 - **Claude gateway and Anthropic** (not watched by the script; check by hand when a check starts failing): the

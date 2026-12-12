@@ -123,26 +123,36 @@ function windowsOf(reading: Reading & { kind: "ok" }): WindowReading[] {
 }
 
 /**
- * Until when an account is at its limit, by its newest check, or null when it is not. A window
- * used up counts until its reset; a refusal without a full window counts until the earliest reset
- * still ahead, or ten minutes when the answer named none.
+ * When the limit a check found ends, judged at the time of the check; null when it found none. A
+ * full window ends at its reset (the latest, if both are full); a refusal without a full window at
+ * the earliest reset that was still ahead then, or ten minutes after the check when the answer
+ * named none.
  */
+function limitEnd(reading: Reading): number | null {
+  if (reading.kind === "error") return reading.error === "limited" ? (reading.retryAt ?? reading.at + CHECK_EVERY_MS) : null;
+  const windows = windowsOf(reading);
+  const full = windows.filter((w) => w.used >= 1).map((w) => w.resetsAt);
+  if (full.length > 0) return Math.max(...full);
+  if (!reading.rejected) return null;
+  const ahead = windows.map((w) => w.resetsAt).filter((t) => t > reading.at);
+  return ahead.length > 0 ? Math.min(...ahead) : reading.at + CHECK_EVERY_MS;
+}
+
+/** Until when an account is at its limit, by its newest check, or null when it is not. */
 export function limitedUntil(latest: Reading | undefined, now: number): number | null {
-  if (!latest) return null;
-  let until: number | null = null;
-  if (latest.kind === "error") {
-    if (latest.error !== "limited") return null;
-    until = latest.retryAt ?? latest.at + CHECK_EVERY_MS;
-  } else {
-    const windows = windowsOf(latest);
-    const full = windows.filter((w) => w.used >= 1 && w.resetsAt > now).map((w) => w.resetsAt);
-    if (full.length > 0) until = Math.max(...full);
-    else if (latest.rejected) {
-      const ahead = windows.map((w) => w.resetsAt).filter((t) => t > now);
-      until = ahead.length > 0 ? Math.min(...ahead) : latest.at + CHECK_EVERY_MS;
-    }
-  }
+  const until = latest ? limitEnd(latest) : null;
   return until !== null && until > now ? until : null;
+}
+
+/**
+ * Whether the newest check found a limit that has ended since. Its numbers are from before the
+ * reset, so they tell nothing now: the account counts as unchecked until it is checked again. A
+ * check made after the reset it names is no such check: checking again would only repeat it.
+ */
+export function limitEnded(history: readonly Reading[], now: number): boolean {
+  const latest = history.at(-1);
+  const until = latest ? limitEnd(latest) : null;
+  return until !== null && latest!.at < until && until <= now;
 }
 
 /**
@@ -184,13 +194,10 @@ export type AccountState =
 
 export function accountState(history: readonly Reading[], now: number): AccountState {
   const latest = history.at(-1);
-  if (!latest || now - latest.at > STALE_MS) {
-    // A limit outlasts the check that found it.
-    const until = limitedUntil(latest, now);
-    return until !== null && latest ? { kind: "limited", until, reading: latest } : { kind: "unknown" };
-  }
+  // A limit outlasts the check that found it.
   const until = limitedUntil(latest, now);
-  if (until !== null) return { kind: "limited", until, reading: latest };
+  if (until !== null && latest) return { kind: "limited", until, reading: latest };
+  if (!latest || now - latest.at > STALE_MS || limitEnded(history, now)) return { kind: "unknown" };
   if (latest.kind === "error") return { kind: "error", error: latest.error, status: latest.status, at: latest.at };
   const fiveHourRunsOut = runsOutAt(history, "fiveHour");
   const weekRunsOut = runsOutAt(history, "week");
@@ -321,8 +328,9 @@ export function decideSwitch(input: {
 
 /**
  * The account an agent gets when it opens: its override while the account it left is at its
- * limit; else `chosen` (its project's or the active one); with automatic switching on and `chosen`
- * at its limit, the account `recommend` picks instead, which becomes its override.
+ * limit, else `chosen` (its project's or the active one). With automatic switching on and that
+ * account at its limit (the override's too), the account `recommend` picks instead, which becomes
+ * its override.
  */
 export function accountAtOpen(input: {
   chosen: string | null;
@@ -333,15 +341,42 @@ export function accountAtOpen(input: {
   now: number;
 }): { account: string | null; newOverride: Override | null } {
   const { override, accounts, histories, now } = input;
-  const known = (name: string) => accounts.some((a) => a.name === name);
-  if (override && override.until > now && known(override.account)) return { account: override.account, newOverride: null };
-  const chosen = input.chosen;
-  if (!chosen || !input.autoSwitch) return { account: chosen, newOverride: null };
-  const state = accountState(histories[chosen] ?? [], now);
-  if (state.kind !== "limited") return { account: chosen, newOverride: null };
-  const pick = recommend(accounts, histories, now, [chosen]);
-  if (pick.kind !== "pick") return { account: chosen, newOverride: null };
-  return { account: pick.name, newOverride: { account: pick.name, from: chosen, until: state.until, at: now } };
+  const live = override && override.until > now && accounts.some((a) => a.name === override.account);
+  const current = live ? override.account : input.chosen;
+  if (!current || !input.autoSwitch) return { account: current, newOverride: null };
+  const state = accountState(histories[current] ?? [], now);
+  if (state.kind !== "limited") return { account: current, newOverride: null };
+  const pick = recommend(accounts, histories, now, [current]);
+  if (pick.kind !== "pick") return { account: current, newOverride: null };
+  return { account: pick.name, newOverride: { account: pick.name, from: current, until: state.until, at: now } };
+}
+
+/** An agent that stopped at its account's limit with no other account free, waiting to go on. */
+export interface Waiting {
+  projectId: string | null;
+  projectName: string | null;
+  /** The account it stopped on. */
+  from: string;
+  since: number;
+}
+
+/**
+ * The account a waiting agent goes on with now, or null while it has to wait: the account it
+ * would get as it opens, once that one has room by a check made after the limit (not merely by a
+ * reset that passed).
+ */
+export function resumeAccount(input: {
+  waiting: Waiting;
+  chosen: string | null;
+  override: Override | null;
+  autoSwitch: boolean;
+  accounts: readonly ClaudeAccount[];
+  histories: Histories;
+  now: number;
+}): string | null {
+  const { account } = accountAtOpen(input);
+  if (!account) return null;
+  return accountState(input.histories[account] ?? [], input.now).kind === "ok" ? account : null;
 }
 
 /** The window lengths, for Paseo's usage cards. */
