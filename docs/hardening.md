@@ -17,9 +17,8 @@ Nothing to set up. Each item links to the paragraph of [Security](security.md) t
 
 Before each run the plugin checks who can change the program it starts: the box command
 ([Security](security.md#box-command-check)) and `paseo`, which it looks up on the daemon's `PATH` itself
-([Security](security.md#paseo-cli-check)). A program another user could swap is not started. The check does not
-reach the `node` that `paseo` runs with nor what `paseo` starts by name, so keep every folder of the daemon's `PATH`
-safe.
+([Security](security.md#paseo-cli-check)), and every folder of the `PATH` each of them gets, where `paseo` finds
+its `node` and the box command finds `podman`. A program another user could swap is not started.
 
 <a id="standard-no-program-from-settings"></a>
 

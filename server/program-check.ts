@@ -9,10 +9,13 @@ import { isAbsolute, posix } from "node:path";
  * with the sticky bit and owned by root (such as /tmp). It holds along the path as written (a symlink in the last part
  * not followed: its owner counts, its mode means nothing) and along the path after resolving symlinks, the file
  * included, which has to be a regular file; a symlink among the folders as written has to belong to root or the
- * daemon's user too. The answer is the resolved path, the one checked, so the start follows no link again. For a bare name, the plugin looks it up on PATH itself like execvp (the
- * first entry with an executable regular file of that name), and every PATH folder searched before the match is
- * checked as a folder; an empty or relative entry before it is refused. Anything a stat call refuses is a refusal
- * with its error code; only a program that is not there is no refusal, it cannot start as before.
+ * daemon's user too. The answer is the resolved path, the one checked, so the start follows no link again. Every
+ * folder of the PATH the program gets is checked as a folder first, for an absolute path and a bare name alike: the
+ * program searches the whole PATH itself (`#!/usr/bin/env node`, a box command that starts `podman`), so what it can
+ * find there lies in checked folders; an empty or relative entry anywhere is refused. A bare name the plugin then looks
+ * up on that PATH itself like execvp (the first entry with an executable regular file of that name). Anything a stat
+ * call refuses is a refusal with its error code; only a program that is not there is no refusal, it cannot start as
+ * before.
  */
 
 /** Why a program is refused, in the fixed words the daemon log gives after the path. */
@@ -130,10 +133,11 @@ async function checkFolders(
 }
 
 /**
- * A PATH folder searched before the match: the folders as written and after resolving symlinks. One that is not
- * there holds nothing to start, and its folders above it were safe, so nobody else can make it.
+ * A PATH entry: absolute, and its folders as written and after resolving symlinks safe. One that is not there holds
+ * nothing to start, and its folders above it were safe, so nobody else can make it.
  */
-async function checkSearchedFolder(folder: string, uid: number, facts: FileFacts): Promise<Verdict> {
+async function checkPathEntry(folder: string, uid: number, facts: FileFacts): Promise<Verdict> {
+  if (!isAbsolute(folder)) return refuse(folder, REFUSAL.notAbsoluteEntry);
   const written = await checkFolders(prefixes(folder), uid, facts, () => OK);
   if (!written.ok) return written;
   const real = await facts.realpath(folder);
@@ -174,19 +178,20 @@ export async function checkProgram(request: ProgramRequest, facts: FileFacts = d
   const { program, uid } = request;
   if (uid === undefined || !Number.isSafeInteger(uid) || uid < 0)
     return { ok: false, kind: "refused", path: program, reason: REFUSAL.ownerUnknown };
-  if (isAbsolute(program)) {
-    return checkFile(program, uid, facts);
+  // An empty PATH is one empty entry, as execvp reads it.
+  const entries = request.pathValue === undefined ? [] : request.pathValue.split(":");
+  for (const entry of entries) {
+    const verdict = await checkPathEntry(entry, uid, facts);
+    if (!verdict.ok) return verdict.check;
   }
-  if (!bareName(program) || request.pathValue === undefined) return { ok: false, kind: "notFound", code: "ENOENT" };
-  for (const entry of request.pathValue.split(":")) {
-    if (!isAbsolute(entry)) return { ok: false, kind: "refused", path: entry, reason: REFUSAL.notAbsoluteEntry };
+  if (isAbsolute(program)) return checkFile(program, uid, facts);
+  if (!bareName(program)) return { ok: false, kind: "notFound", code: "ENOENT" };
+  for (const entry of entries) {
     const candidate = posix.join(entry, program);
     const found = await facts.stat(candidate);
     if (found.ok && found.type === "file" && (await facts.executable(candidate))) {
       return checkFile(candidate, uid, facts);
     }
-    const verdict = await checkSearchedFolder(entry, uid, facts);
-    if (!verdict.ok) return verdict.check;
   }
   return { ok: false, kind: "notFound", code: "ENOENT" };
 }

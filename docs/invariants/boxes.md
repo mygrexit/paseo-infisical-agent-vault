@@ -420,9 +420,12 @@ user ID is `process.getuid()`, and without one every program is refused. The fil
 the path as written (a folder that is a symlink belongs to root or the daemon's user ID too and is judged by the
 folder it points to; a symlink in the last part is not followed, its owner counts) and along the path after resolving symlinks, belong to root or the daemon's user ID and are not writable by
 group or others; a folder others may write passes only with the sticky bit and owned by root. The file is a regular
-file. For a bare name, the module looks it up on the `PATH` it is given like execvp (the first entry with an
-executable regular file of that name); every `PATH` folder searched before the match passes the folder rule, and an
-empty or relative entry before it is refused. A stat call that fails is a refusal with its error code; a program
+file. Every folder of the `PATH` the program gets passes the folder rule first, for an absolute path and a bare name
+alike, as written and after resolving symlinks (a folder that is not there passes when the folders above it do), and
+an empty or relative entry anywhere in it is refused: the program searches the whole `PATH` itself (a script's
+`#!/usr/bin/env node`, a box command that starts `podman`), so what it finds there lies in checked folders. Without a
+`PATH` nothing more is checked. For a bare name, the module then looks it up on that `PATH` like execvp (the first
+entry with an executable regular file of that name). A stat call that fails is a refusal with its error code; a program
 that is not there is no refusal but ends as one that cannot start (`ENOENT`). A refused program never starts; a
 cancel or the plugin's stop while the check runs ends the run with nothing started. The box command's list then
 gives no list and one log line `box command: <path> <reason>`; an action fails as *could not start* with the one
@@ -439,10 +442,11 @@ same check by its bare name (PC8).
   started at its path", "B26: another owner, a part group or others may write, or no regular file is refused, naming
   the part", "B26: without the daemon's user ID every program is refused", "B26: a symlink is checked along the path
   as written and along the file it points to, and the file it points to is started", "B26: a program that is not there is no refusal but a program that
-  cannot start", "B26: a bare name is looked up on PATH like execvp, and every folder searched before it is checked",
+  cannot start", "B26: a bare name is looked up on PATH like execvp, and every PATH folder is checked", "B26: a box command (an
+  absolute path) is started only when every folder of the PATH it gets is safe",
   "B26: for any owners and modes along /x/y/box, the program starts exactly when every part is safe, else the first
-  unsafe part from the top is named", "B26: for any PATH, the match is started exactly when no entry before it is
-  empty, relative or unsafe", "B26: the refusals are the documented fixed words" (`test/program-check.test.ts`, over
+  unsafe part from the top is named", "B26: for any PATH, the match is started exactly when no entry of it is
+  empty, relative or unsafe, else the first such entry is named", "B26: the refusals are the documented fixed words" (`test/program-check.test.ts`, over
   a file system in memory)
 - "B26: a box command whose file or folder is unsafe gives no box list, starts nothing, and logs its path and why
   once; once repaired the next read lists" (`test/box-source.test.ts`)

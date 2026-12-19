@@ -414,7 +414,7 @@ const ANSWER: CliResult = { ok: true, output: { id: "a0000001", status: "deleted
 const ranAs = (home: string) =>
   (JSON.parse(readFileSync(join(home, "seen.json"), "utf8")) as { program: string }).program;
 
-test("PC8: a paseo in a folder group may write, or behind a folder on the PATH group or others may write (with or without a paseo in it), is not started: a fixed failure, the path only in the log; once repaired the run starts the path the lookup found", async () => {
+test("PC8: a paseo in a folder group may write, or with a folder on the PATH group or others may write (before it, with or without a paseo in it, or after it), is not started: a fixed failure, the path only in the log; once repaired the run starts the path the lookup found", async () => {
   const layouts: Array<{
     what: string;
     env: NodeJS.ProcessEnv;
@@ -451,6 +451,21 @@ test("PC8: a paseo in a folder group may write, or behind a folder on the PATH g
       repair: () => chmodSync(early, 0o755),
     });
   }
+  {
+    // After the match: `#!/usr/bin/env node` looks node up on the whole PATH, so a node of another user there runs.
+    const { dir, home, env } = host("echo");
+    const late = join(dir, "late");
+    mkdirSync(late, { mode: 0o755 });
+    chmodSync(late, 0o777);
+    layouts.push({
+      what: "a folder others may write later on the PATH, after paseo",
+      env: { ...env, PATH: `${env.PATH}:${late}` },
+      home,
+      part: late,
+      found: join(dir, "bin", "paseo"),
+      repair: () => chmodSync(late, 0o755),
+    });
+  }
   for (const { what, env, home, part, found, repair } of layouts) {
     const refused = await checkedRun(env, home);
     assert.deepEqual(refused.result, UNSAFE, what);
@@ -466,14 +481,17 @@ test("PC8: a paseo in a folder group may write, or behind a folder on the PATH g
   }
 });
 
-test("PC8: an empty or relative PATH entry before paseo is refused, and nothing starts", async () => {
-  for (const [entry, shown] of [
-    ["", ""],
-    ["bin", "bin"],
-    [".", "."],
+test("PC8: an empty or relative PATH entry before or after paseo is refused, and nothing starts", async () => {
+  for (const [entry, shown, after] of [
+    ["", "", false],
+    ["bin", "bin", false],
+    [".", ".", false],
+    ["", "", true],
+    ["bin", "bin", true],
   ] as const) {
     const { home, env } = host("echo");
-    const refused = await checkedRun({ ...env, PATH: `${entry}:${env.PATH}` }, home);
+    const PATH = after ? `${env.PATH}:${entry}` : `${entry}:${env.PATH}`;
+    const refused = await checkedRun({ ...env, PATH }, home);
     assert.deepEqual(refused.result, UNSAFE, JSON.stringify(entry));
     assert.equal(refused.started, 0, JSON.stringify(entry));
     assert.deepEqual(refused.lines, [`paseo cli: ${shown} is not an absolute PATH entry`], JSON.stringify(entry));

@@ -215,22 +215,41 @@ const pathTree: Tree = {
   "/n/paseo": file(ME, 0o644),
 };
 
-test("B26: a bare name is looked up on PATH like execvp, and every folder searched before it is checked", async () => {
+test("B26: a bare name is looked up on PATH like execvp, and every PATH folder is checked", async () => {
   assert.deepEqual(await check(pathTree, "paseo", ME, "/a:/b:/c"), started("/b/paseo"));
   // A file that is not executable is passed over, as execvp does; a folder that is not there holds nothing.
   assert.deepEqual(await check(pathTree, "paseo", ME, "/n:/gone:/c"), started("/c/paseo"));
-  // An empty or relative entry before the match; after it, it is never reached.
+  // An empty or relative entry anywhere, before the match or after it: the program gets the whole PATH.
   assert.deepEqual(await check(pathTree, "paseo", ME, "/a::/b"), refused("", REFUSAL.notAbsoluteEntry));
   assert.deepEqual(await check(pathTree, "paseo", ME, "bin:/b"), refused("bin", REFUSAL.notAbsoluteEntry));
-  assert.deepEqual(await check(pathTree, "paseo", ME, "/b:bin:"), started("/b/paseo"));
-  // A match in a later folder after a bad one, and a bad folder with a paseo in it.
+  assert.deepEqual(await check(pathTree, "paseo", ME, "/b:bin"), refused("bin", REFUSAL.notAbsoluteEntry));
+  assert.deepEqual(await check(pathTree, "paseo", ME, "/b:"), refused("", REFUSAL.notAbsoluteEntry));
+  // A match in a later folder after a bad one, a bad folder with a paseo in it, and a bad folder after the match,
+  // where `#!/usr/bin/env node` would look for node.
   assert.deepEqual(await check(pathTree, "paseo", ME, "/bad:/b"), refused("/bad", REFUSAL.writable));
   assert.deepEqual(await check(pathTree, "paseo", ME, "/badp:/b"), refused("/badp", REFUSAL.writable));
+  assert.deepEqual(await check(pathTree, "paseo", ME, "/b:/bad"), refused("/bad", REFUSAL.writable));
+  assert.deepEqual(await check(pathTree, "paseo", ME, "/b:/c:/badp"), refused("/badp", REFUSAL.writable));
   // Found nowhere: no refusal, the program cannot start.
   assert.deepEqual(await check(pathTree, "paseo", ME, "/a"), { ok: false, kind: "notFound", code: "ENOENT" });
   assert.deepEqual(await check(pathTree, "paseo", ME), { ok: false, kind: "notFound", code: "ENOENT" });
   // A folder of root that others may write, with the sticky bit, may come before the match.
   assert.deepEqual(await check({ ...pathTree, "/tmp": dir(0, 0o1777) }, "paseo", ME, "/tmp:/b"), started("/b/paseo"));
+});
+
+test("B26: a box command (an absolute path) is started only when every folder of the PATH it gets is safe", async () => {
+  const tree = { ...pathTree, ...optTree() };
+  // No PATH: nothing to look a name up on, nothing more to check.
+  assert.deepEqual(await check(tree, "/opt/box"), started("/opt/box"));
+  assert.deepEqual(await check(tree, "/opt/box", ME, "/a:/b:/gone"), started("/opt/box"));
+  assert.deepEqual(await check(tree, "/opt/box", ME, "/a:/bad"), refused("/bad", REFUSAL.writable));
+  assert.deepEqual(await check(tree, "/opt/box", ME, "/a:rel"), refused("rel", REFUSAL.notAbsoluteEntry));
+  assert.deepEqual(await check(tree, "/opt/box", ME, "/a:"), refused("", REFUSAL.notAbsoluteEntry));
+  // An empty PATH is one empty entry, as execvp reads it.
+  assert.deepEqual(await check(tree, "/opt/box", ME, ""), refused("", REFUSAL.notAbsoluteEntry));
+  // A PATH folder behind a symlink is judged by the folder it points to, naming the entry.
+  const linked = { ...tree, "/l": link("/bad", 0) };
+  assert.deepEqual(await check(linked, "/opt/box", ME, "/l"), refused("/l", REFUSAL.writable));
 });
 
 /** A part's owner and mode, safe or not. */
@@ -266,18 +285,19 @@ test("B26: for any owners and modes along /x/y/box, the program starts exactly w
   );
 });
 
-test("B26: for any PATH, the match is started exactly when no entry before it is empty, relative or unsafe", async () => {
+test("B26: for any PATH, the match is started exactly when no entry of it is empty, relative or unsafe, else the first such entry is named", async () => {
   const entries = ["/a", "/b", "/c", "/bad", "/badp", "/n", "/gone", "", "rel"] as const;
   await fc.assert(
     fc.asyncProperty(fc.array(fc.constantFrom(...entries), { maxLength: 6 }), async (list) => {
       const result = await check(pathTree, "paseo", ME, list.join(":"));
       // An empty PATH is one empty entry, as execvp reads it.
-      for (const entry of list.join(":").split(":")) {
+      const all = list.join(":").split(":");
+      for (const entry of all) {
         if (entry === "" || entry === "rel") return assert.deepEqual(result, refused(entry, REFUSAL.notAbsoluteEntry));
         if (entry === "/bad" || entry === "/badp") return assert.deepEqual(result, refused(entry, REFUSAL.writable));
-        if (entry === "/b" || entry === "/c") return assert.deepEqual(result, started(`${entry}/paseo`));
       }
-      assert.deepEqual(result, { ok: false, kind: "notFound", code: "ENOENT" });
+      const match = all.find((entry) => entry === "/b" || entry === "/c");
+      assert.deepEqual(result, match ? started(`${match}/paseo`) : { ok: false, kind: "notFound", code: "ENOENT" });
     }),
     params,
   );

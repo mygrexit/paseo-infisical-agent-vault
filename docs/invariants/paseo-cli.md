@@ -123,21 +123,22 @@ Cases it closed: the two runners' allowlist filters, output caps and group kills
 ### PC8
 
 Before each run, `paseo` goes through the program check of `server/child-run.ts` by its bare name, by the rule of
-invariant B26, which holds it once: looked up on the `PATH` the CLI gets, with every `PATH` folder
-searched before the match checked, and started as the file the check passed, never by the name, with the path the
+invariant B26, which holds it once: looked up on the `PATH` the CLI gets, with every folder of that `PATH` checked
+(after the match too, where `#!/usr/bin/env node` looks for `node`), and started as the file the check passed, never by the name, with the path the
 lookup found as its argv[0]. A refused `paseo` starts nothing and fails as `not-started` with the fixed code
 `UNSAFE`; the path and why go only into the one log line `paseo cli: <path> <reason>`, through the runner's `log`,
 which the plugin hands its log sink. A `paseo` found nowhere on the `PATH`, or no `PATH` at all, is no refusal: it
 fails as `not-started` with `ENOENT`, and nothing is logged. A repaired `paseo` runs from the next run on. *Narrowed*:
-the interpreter a script names (`#!/usr/bin/env node` looks `node` up on the whole `PATH` it gets, also after the
-match) and any program `paseo` starts by name are not checked.
+the interpreter file itself is not checked (its folder is, as a `PATH` folder), nor an interpreter named by absolute
+path (`#!/opt/x/node`), a program `paseo` starts by absolute path, or what `node` loads from `paseo`'s package
+folder.
 
 **Test:**
 
-- "PC8: a paseo in a folder group may write, or behind a folder on the PATH group or others may write (with or without
-  a paseo in it), is not started: a fixed failure, the path only in the log; once repaired the run starts the path the
+- "PC8: a paseo in a folder group may write, or with a folder on the PATH group or others may write (before it, with
+  or without a paseo in it, or after it), is not started: a fixed failure, the path only in the log; once repaired the run starts the path the
   lookup found"
-- "PC8: an empty or relative PATH entry before paseo is refused, and nothing starts"
+- "PC8: an empty or relative PATH entry before or after paseo is refused, and nothing starts"
 - "PC8: a paseo found nowhere on the PATH is no refusal: it cannot start (ENOENT), and nothing is logged"
 - "B26, PC8: a program behind a symlink starts as the checked file and gets the path as written, or as found on the
   PATH, as its argv[0]: the box command's form and Paseo's CLI's" (`test/child-run.test.ts`)
